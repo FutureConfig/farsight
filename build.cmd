@@ -1,0 +1,47 @@
+@echo off
+rem Builds build\farsight-agent.exe and build\farsight.exe (agent embedded).
+rem Needs the MSVC C++ build tools (VS 2022 or Build Tools) and a Windows SDK.
+rem   build.cmd          build everything
+rem   build.cmd agent    build only the agent
+rem   build.cmd dev      build the viewer as farsight-dev.exe (leaves a running farsight.exe alone)
+setlocal
+cd /d "%~dp0"
+
+if defined VSCMD_VER goto :build
+set "VCVARS="
+set "VSINST=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
+if not exist "%VSINST%\vswhere.exe" goto :novswhere
+pushd "%VSINST%"
+for /f "usebackq delims=" %%i in (`.\vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2^>nul`) do set "VCVARS=%%i\VC\Auxiliary\Build\vcvars64.bat"
+popd
+:novswhere
+if not defined VCVARS set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" goto :notools
+call "%VCVARS%" >nul 2>&1 || exit /b 1
+goto :build
+
+:notools
+echo Could not find vcvars64.bat - install the MSVC C++ build tools.
+exit /b 1
+
+:build
+if not exist build mkdir build
+set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W3 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /Fobuild\ /Fdbuild\
+
+echo == agent
+cl %CFLAGS% src\agent.cpp src\collector.cpp /Fe:build\farsight-agent.exe ^
+  /link /SUBSYSTEM:CONSOLE ntdll.lib dxgi.lib gdi32.lib advapi32.lib iphlpapi.lib psapi.lib || exit /b 1
+
+if "%1"=="agent" exit /b 0
+if not exist src\app.cpp exit /b 0
+
+rem "build.cmd dev" writes build\farsight-dev.exe, so a running farsight.exe is left alone.
+set OUT=build\farsight.exe
+if "%1"=="dev" set OUT=build\farsight-dev.exe
+
+echo == viewer
+rc /nologo /fo build\farsight.res src\farsight.rc || exit /b 1
+cl %CFLAGS% src\app.cpp src\collector.cpp build\farsight.res /Fe:%OUT% ^
+  /link /SUBSYSTEM:WINDOWS /MANIFEST:NO ntdll.lib dxgi.lib d3d11.lib d2d1.lib dwrite.lib dwmapi.lib dxguid.lib gdi32.lib user32.lib ^
+  advapi32.lib iphlpapi.lib psapi.lib shell32.lib ole32.lib credui.lib crypt32.lib || exit /b 1
+echo == done: %OUT%

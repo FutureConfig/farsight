@@ -1,0 +1,1175 @@
+// Host model + connections for the viewer. Each machine has one worker thread:
+// "this PC" samples in-process; remote machines run the agent over ssh.exe and
+// stream frames back through its stdout. Included once, by app.cpp.
+#pragma once
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shlobj.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cwctype>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "collector.h"
+#include "proto.h"
+
+constexpr uint64_t CAP = 8192;   // samples of history kept per series (power of two)
+constexpr int AGENT_RESOURCE_ID = 101;
+
+inline double nowSec() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return static_cast<double>(q.QuadPart) / static_cast<double>(f.QuadPart);
+}
+
+inline std::wstring widen(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+inline std::string narrow(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// Connection log, enabled by setting FARSIGHT_LOG=<file>. Handy when a machine
+// refuses to connect: it records each ssh/scp attempt and how it ended.
+inline void logf(const wchar_t* fmt, ...) {
+    static std::mutex mu;
+    static HANDLE file = [] {
+        wchar_t path[MAX_PATH];
+        DWORD n = GetEnvironmentVariableW(L"FARSIGHT_LOG", path, MAX_PATH);
+        if (!n || n >= MAX_PATH) return INVALID_HANDLE_VALUE;
+        return CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+    }();
+    if (file == INVALID_HANDLE_VALUE) return;
+    wchar_t msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(msg, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    wchar_t line[1100];
+    swprintf_s(line, L"%9.3f  %s\r\n", nowSec(), msg);
+    std::string out = narrow(line);
+    std::lock_guard<std::mutex> lk(mu);
+    DWORD wr = 0;
+    WriteFile(file, out.data(), static_cast<DWORD>(out.size()), &wr, nullptr);
+}
+
+struct Series {
+    std::vector<float> v;
+    Series() : v(CAP, 0.f) {}
+    float& at(uint64_t i) { return v[i & (CAP - 1)]; }
+    float at(uint64_t i) const { return v[i & (CAP - 1)]; }
+};
+
+enum class HostState { Connecting, Deploying, Online, Offline };
+
+// A GPU exposes a dozen or more engines, several of them doing the same kind
+// of work (four "Copy" nodes, two encoders...). For the graph they are folded
+// into these kinds; each kind's value is its busiest engine, the same rule
+// Task Manager uses for the adapter as a whole.
+enum GpuWork : uint8_t { GW_3D, GW_COMPUTE, GW_DECODE, GW_ENCODE, GW_VIDEO, GW_COPY, GW_OTHER, GW_COUNT };
+
+inline GpuWork gpuWorkOf(std::wstring name) {
+    CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
+    auto has = [&](const wchar_t* s) { return name.find(s) != std::wstring::npos; };
+    if (has(L"decode") || has(L"jpeg")) return GW_DECODE;
+    if (has(L"encode")) return GW_ENCODE;
+    if (has(L"video") || has(L"codec")) return GW_VIDEO;
+    if (has(L"compute") || has(L"cuda") || has(L"ofa")) return GW_COMPUTE;
+    if (has(L"3d")) return GW_3D;
+    if (has(L"copy")) return GW_COPY;
+    return GW_OTHER;
+}
+
+struct GpuDesc {
+    std::wstring name;
+    uint64_t dedicatedTotal = 0, sharedTotal = 0;
+    std::vector<std::wstring> engines;
+    std::vector<uint8_t> engineWork;   // GpuWork per engine
+};
+
+struct ProcRow {
+    uint32_t pid = 0, threads = 0;
+    float cpu = 0, gpu = 0, io = 0;
+    uint64_t mem = 0;
+    std::wstring name, lower;
+};
+
+struct VolRow {
+    std::wstring name;
+    uint64_t total = 0, free = 0;
+};
+
+struct Host;
+inline std::mutex g_mu;                              // guards all Host data below "guarded"
+inline std::vector<std::unique_ptr<Host>> g_hosts;   // guarded by g_mu
+inline std::atomic<int> g_intervalMs{100};
+inline bool g_demo = false;   // --demo: invented machines, nothing saved
+inline HANDLE g_job = nullptr;
+inline std::mutex g_spawnMu;
+inline std::wstring g_agentPath, g_agentName, g_agentDir;
+
+// How a remote machine is reached. Auto tries SSH, then WinRM.
+enum class Transport { Auto, Ssh, WinRm };
+
+struct Host {
+    int id = 0;
+    std::wstring target;   // host or user@host; empty for the local machine
+    bool local = false;
+    std::atomic<Transport> pref{Transport::Auto};     // what the user asked for
+    int port = 0;          // 0 = the usual port. A given port is for SSH, or for WinRM when pinned to WinRM.
+    std::atomic<Transport> active{Transport::Auto};   // what the live session uses (Auto = none yet)
+
+    // ---- guarded by g_mu -------------------------------------------------
+    HostState state = HostState::Connecting;
+    std::wstring status = L"Connecting";
+    bool haveHello = false;
+    std::wstring name, os, cpuName;
+    uint32_t logical = 0, cores = 0;
+    uint64_t ramTotal = 0;
+    std::vector<GpuDesc> gpus;
+    std::vector<std::wstring> disks;
+
+    uint64_t epoch = 1;   // bumped whenever the series layout is rebuilt
+    uint64_t n = 0;       // samples appended so far
+    std::vector<double> t = std::vector<double>(CAP, 0.0);   // viewer-clock seconds
+    Series cpu, cpuKernel, mem, netRx, netTx, diskR, diskW;
+    std::vector<Series> gpuUtil, gpuMem, gpuTemp;
+    std::vector<Series> gpuWork;     // [gpu * GW_COUNT + kind], percent
+    std::vector<uint8_t> coreHist;   // CAP columns x logical rows, 0..255
+    proto::Fast last;
+
+    std::vector<ProcRow> procs;
+    std::vector<VolRow> vols;
+    uint64_t procSeq = 0;
+    uint64_t uptimeMs = 0;
+    uint32_t nproc = 0, nthreads = 0, nhandles = 0;
+
+    double clockOffset = 0;
+    bool haveOffset = false;
+    double interval = 0.1;   // smoothed sample spacing, seconds
+    double lastArrival = 0;
+
+    // ---- connection ------------------------------------------------------
+    std::thread th, slowTh;
+    std::atomic<bool> quit{false};
+    HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::mutex connMu;
+    HANDLE hProcess = nullptr, hStdin = nullptr;   // guarded by connMu
+    int sentInterval = 0;
+
+    ~Host() { CloseHandle(wake); }
+
+    uint64_t first() const { return n > CAP ? n - CAP : 0; }
+    double timeAt(uint64_t i) const { return t[i & (CAP - 1)]; }
+
+    void setState(HostState s, const std::wstring& text) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        state = s;
+        status = text;
+    }
+
+    void onHello(const proto::Hello& h) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        bool sameShape = haveHello && logical == h.logical && gpus.size() == h.gpus.size();
+        name = widen(h.host);
+        os = widen(h.os);
+        cpuName = widen(h.cpu);
+        logical = h.logical;
+        cores = h.cores;
+        ramTotal = h.ramTotal;
+        gpus.clear();
+        for (auto& g : h.gpus) {
+            GpuDesc d;
+            d.name = widen(g.name);
+            d.dedicatedTotal = g.dedicatedTotal;
+            d.sharedTotal = g.sharedTotal;
+            for (auto& e : g.engines) {
+                d.engines.push_back(widen(e));
+                d.engineWork.push_back(gpuWorkOf(d.engines.back()));
+            }
+            gpus.push_back(std::move(d));
+        }
+        disks.clear();
+        for (auto& k : h.disks) disks.push_back(widen(k));
+        if (!sameShape) {
+            epoch++;
+            n = 0;
+            gpuUtil.assign(gpus.size(), Series());
+            gpuMem.assign(gpus.size(), Series());
+            gpuTemp.assign(gpus.size(), Series());
+            gpuWork.assign(gpus.size() * GW_COUNT, Series());
+            coreHist.assign(CAP * std::max<uint32_t>(1, logical), 0);
+        }
+        haveHello = true;
+        haveOffset = false;
+        state = HostState::Online;
+        status = L"Online";
+    }
+
+    void onFast(proto::Fast&& f, double arrival) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!haveHello) return;
+        double agentT = f.tUs * 1e-6;
+        double cand = arrival - agentT;
+        if (!haveOffset) {
+            clockOffset = cand;
+            haveOffset = true;
+        } else if (cand < clockOffset) {
+            clockOffset = cand;                         // a faster delivery: tighter bound
+        } else {
+            clockOffset += (cand - clockOffset) * 0.002;   // follow slow clock drift
+        }
+        double ts = agentT + clockOffset;
+        if (n > 0) {
+            double prev = timeAt(n - 1);
+            double dt = ts - prev;
+            if (dt > 0 && dt < 5.0) interval += (dt - interval) * 0.1;
+            if (ts <= prev) ts = prev + 1e-4;
+        }
+        uint64_t i = n;
+        t[i & (CAP - 1)] = ts;
+        cpu.at(i) = f.cpu;
+        cpuKernel.at(i) = f.cpuKernel;
+        mem.at(i) = f.memTotal ? float(double(f.memTotal - f.memAvail) / double(f.memTotal) * 100.0) : 0.f;
+        netRx.at(i) = f.netRx;
+        netTx.at(i) = f.netTx;
+        float r = 0, w = 0;
+        for (auto& d : f.disks) { r += d.readBps; w += d.writeBps; }
+        diskR.at(i) = r;
+        diskW.at(i) = w;
+        for (size_t g = 0; g < gpuUtil.size() && g < f.gpus.size(); g++) {
+            gpuUtil[g].at(i) = f.gpus[g].util;
+            uint64_t tot = gpus[g].dedicatedTotal;
+            gpuMem[g].at(i) = tot ? float(std::min(1.0, double(f.gpus[g].dedicatedUsed) / double(tot)) * 100.0) : 0.f;
+            gpuTemp[g].at(i) = f.gpus[g].temp;
+            float work[GW_COUNT] = {};
+            const auto& kinds = gpus[g].engineWork;
+            for (size_t e = 0; e < f.gpus[g].engines.size() && e < kinds.size(); e++)
+                work[kinds[e]] = std::max(work[kinds[e]], f.gpus[g].engines[e]);
+            if (gpuWork.size() == gpus.size() * GW_COUNT)
+                for (int k = 0; k < GW_COUNT; k++) gpuWork[g * GW_COUNT + k].at(i) = work[k];
+        }
+        if (logical && coreHist.size() == CAP * logical) {
+            uint8_t* col = &coreHist[(i & (CAP - 1)) * logical];
+            for (uint32_t c = 0; c < logical; c++) {
+                float v = c < f.cores.size() ? f.cores[c] : 0.f;
+                col[c] = static_cast<uint8_t>(std::clamp(v * 2.55f + 0.5f, 0.f, 255.f));
+            }
+        }
+        last = std::move(f);
+        lastArrival = arrival;
+        n++;
+        if (state != HostState::Online) { state = HostState::Online; status = L"Online"; }
+    }
+
+    void onSlow(const proto::Slow& s) {
+        std::vector<ProcRow> rows;
+        rows.reserve(s.procs.size());
+        for (auto& p : s.procs) {
+            ProcRow r;
+            r.pid = p.pid; r.threads = p.threads; r.cpu = p.cpu; r.gpu = p.gpu; r.io = p.ioBps; r.mem = p.mem;
+            r.name = widen(p.name);
+            r.lower = r.name;
+            CharLowerBuffW(r.lower.data(), static_cast<DWORD>(r.lower.size()));
+            rows.push_back(std::move(r));
+        }
+        std::vector<VolRow> vr;
+        for (auto& v : s.vols) vr.push_back(VolRow{widen(v.name), v.total, v.free});
+        std::lock_guard<std::mutex> lk(g_mu);
+        procs = std::move(rows);
+        vols = std::move(vr);
+        procSeq++;
+        uptimeMs = s.uptimeMs;
+        nproc = s.nproc;
+        nthreads = s.nthreads;
+        nhandles = s.nhandles;
+    }
+
+    // Send a command line to the remote agent ("kill 123", "rate 50").
+    void send(const std::string& line) {
+        std::lock_guard<std::mutex> lk(connMu);
+        if (!hStdin) return;
+        std::string s = line + "\n";
+        DWORD wr = 0;
+        WriteFile(hStdin, s.data(), static_cast<DWORD>(s.size()), &wr, nullptr);
+    }
+
+    // Machine name without any "user@" part (what WinRM connects to).
+    std::wstring computer() const {
+        size_t at = target.rfind(L'@');
+        return at == std::wstring::npos ? target : target.substr(at + 1);
+    }
+
+    std::wstring sshPort(const wchar_t* flag) const {   // " -p 2222" for ssh, " -P 2222" for scp
+        if (!port || pref.load() == Transport::WinRm) return {};
+        return std::wstring(L" ") + flag + L" " + std::to_wstring(port);
+    }
+    int winrmPort() const { return pref.load() == Transport::WinRm ? port : 0; }
+
+    void kill(uint32_t pid);   // defined after the transports
+
+    void reconnect() {
+        {
+            std::lock_guard<std::mutex> lk(connMu);
+            if (hProcess) TerminateProcess(hProcess, 1);
+        }
+        SetEvent(wake);
+    }
+
+    void stop() {
+        quit = true;
+        reconnect();
+        if (th.joinable()) th.join();
+        if (slowTh.joinable()) slowTh.join();
+    }
+};
+
+// ------------------------------------------------------------ processes ----
+struct Child {
+    HANDLE proc = nullptr, in = nullptr, out = nullptr, err = nullptr;
+};
+
+inline bool spawn(std::wstring cmd, Child& c, const wchar_t* cwd) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE inR = nullptr, inW = nullptr, outR = nullptr, outW = nullptr, errR = nullptr, errW = nullptr;
+    // One spawn at a time, so a child only ever inherits its own pipe ends.
+    std::lock_guard<std::mutex> lk(g_spawnMu);
+    if (!CreatePipe(&inR, &inW, &sa, 0)) return false;
+    if (!CreatePipe(&outR, &outW, &sa, 1 << 16)) { CloseHandle(inR); CloseHandle(inW); return false; }
+    if (!CreatePipe(&errR, &errW, &sa, 1 << 16)) {
+        CloseHandle(inR); CloseHandle(inW); CloseHandle(outR); CloseHandle(outW);
+        return false;
+    }
+    SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(errR, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = inR;
+    si.hStdOutput = outW;
+    si.hStdError = errW;
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, cwd, &si, &pi);
+    CloseHandle(inR);
+    CloseHandle(outW);
+    CloseHandle(errW);
+    if (!ok) {
+        CloseHandle(inW); CloseHandle(outR); CloseHandle(errR);
+        return false;
+    }
+    if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);
+    CloseHandle(pi.hThread);
+    c.proc = pi.hProcess;
+    c.in = inW;
+    c.out = outR;
+    c.err = errR;
+    return true;
+}
+
+inline bool readExact(HANDLE h, void* buf, size_t n) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    while (n) {
+        DWORD got = 0;
+        if (!ReadFile(h, p, static_cast<DWORD>(std::min<size_t>(n, 1 << 20)), &got, nullptr) || got == 0) return false;
+        p += got;
+        n -= got;
+    }
+    return true;
+}
+
+// Last meaningful line the child wrote to stderr (ssh's own explanation).
+inline std::wstring drainErr(HANDLE h) {
+    std::string all;
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+        char buf[2048];
+        DWORD got = 0;
+        if (!ReadFile(h, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) || got == 0) break;
+        all.append(buf, got);
+        if (all.size() > 16384) break;
+    }
+    std::string best;
+    size_t pos = 0;
+    while (pos < all.size()) {
+        size_t e = all.find('\n', pos);
+        if (e == std::string::npos) e = all.size();
+        std::string line = all.substr(pos, e - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty() && line.rfind("**", 0) != 0) best = line;
+        pos = e + 1;
+    }
+    if (best.size() > 120) best.resize(120);
+    return widen(best);
+}
+
+inline const wchar_t* kSshOpts =
+    L"-o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=3 -o ServerAliveCountMax=2 "
+    L"-o StrictHostKeyChecking=accept-new -o LogLevel=ERROR";
+
+enum class SessionEnd { WasOnline, SshFailed, AgentMissing, WinRmFailed, Restart, Quit };
+
+inline SessionEnd runSession(Host* h, std::wstring& err) {
+    int interval = g_intervalMs.load();
+    std::wstring cmd = std::wstring(L"ssh.exe -T ") + kSshOpts + h->sshPort(L"-p") + L" -- " + h->target +
+                       L" \".\\AppData\\Local\\Temp\\" + g_agentName + L" --agent " + std::to_wstring(interval) + L"\"";
+    Child c;
+    logf(L"[%s] %s", h->target.c_str(), cmd.c_str());
+    if (!spawn(cmd, c, nullptr)) {
+        err = L"Could not start ssh.exe (is the OpenSSH client installed?)";
+        return SessionEnd::SshFailed;
+    }
+    {
+        std::lock_guard<std::mutex> lk(h->connMu);
+        h->hProcess = c.proc;
+        h->hStdin = c.in;
+        h->sentInterval = interval;
+    }
+
+    bool gotHello = false, versionBad = false;
+    std::vector<uint8_t> payload;
+    for (;;) {
+        proto::FrameHdr hdr{};
+        if (!gotHello) {
+            // Tolerate anything a login shell prints before the agent starts:
+            // slide forward until the frame magic lines up.
+            uint32_t win = 0;
+            size_t scanned = 0;
+            bool found = false;
+            for (;;) {
+                uint8_t b;
+                if (!readExact(c.out, &b, 1)) break;
+                win = (win >> 8) | (uint32_t(b) << 24);
+                if (++scanned >= 4 && win == proto::MAGIC) { found = true; break; }
+                if (scanned > (1 << 16)) break;
+            }
+            if (!found) break;
+            hdr.magic = proto::MAGIC;
+            if (!readExact(c.out, reinterpret_cast<uint8_t*>(&hdr) + 4, sizeof(hdr) - 4)) break;
+        } else if (!readExact(c.out, &hdr, sizeof(hdr))) {
+            break;
+        }
+        if (hdr.magic != proto::MAGIC || hdr.len > proto::MAX_PAYLOAD) break;
+        if (hdr.version != proto::VERSION) { versionBad = true; break; }
+        payload.resize(hdr.len);
+        if (hdr.len && !readExact(c.out, payload.data(), hdr.len)) break;
+        double arrival = nowSec();
+        proto::Reader r(payload.data(), payload.size());
+        if (hdr.type == proto::F_HELLO) {
+            proto::Hello hello;
+            if (!proto::decode(r, hello)) break;
+            logf(L"[%s] hello from %s", h->target.c_str(), widen(hello.host).c_str());
+            h->active = Transport::Ssh;
+            h->onHello(hello);
+            gotHello = true;
+        } else if (hdr.type == proto::F_FAST) {
+            proto::Fast f;
+            if (!proto::decode(r, f)) break;
+            h->onFast(std::move(f), arrival);
+            int want = g_intervalMs.load();
+            if (want != h->sentInterval) {
+                h->send("rate " + std::to_string(want));
+                h->sentInterval = want;
+            }
+        } else if (hdr.type == proto::F_SLOW) {
+            proto::Slow s;
+            if (!proto::decode(r, s)) break;
+            h->onSlow(s);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(h->connMu);
+        h->hProcess = nullptr;
+        h->hStdin = nullptr;
+    }
+    CloseHandle(c.in);   // EOF on the agent's stdin makes it exit
+    if (WaitForSingleObject(c.proc, 1500) != WAIT_OBJECT_0) {
+        TerminateProcess(c.proc, 1);
+        WaitForSingleObject(c.proc, 2000);
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(c.proc, &code);
+    err = drainErr(c.err);
+    CloseHandle(c.out);
+    CloseHandle(c.err);
+    CloseHandle(c.proc);
+
+    logf(L"[%s] session ended: hello=%d versionBad=%d exit=%lu stderr=%s", h->target.c_str(), gotHello ? 1 : 0,
+         versionBad ? 1 : 0, code, err.c_str());
+    if (h->quit) return SessionEnd::Quit;
+    if (gotHello && !versionBad) return SessionEnd::WasOnline;
+    if (versionBad) return SessionEnd::AgentMissing;
+    return code == 255 ? SessionEnd::SshFailed : SessionEnd::AgentMissing;
+}
+
+// Run one short command over ssh/scp and wait for it.
+inline DWORD runTool(Host* h, const std::wstring& cmd, const wchar_t* cwd, DWORD timeoutMs, std::wstring& err) {
+    Child c;
+    logf(L"[%s] %s", h->target.c_str(), cmd.c_str());
+    if (!spawn(cmd, c, cwd)) {
+        err = L"Could not start " + cmd.substr(0, cmd.find(L' '));
+        return ~0u;
+    }
+    {
+        std::lock_guard<std::mutex> lk(h->connMu);
+        h->hProcess = c.proc;
+    }
+    CloseHandle(c.in);
+    if (WaitForSingleObject(c.proc, timeoutMs) != WAIT_OBJECT_0) TerminateProcess(c.proc, 1);
+    WaitForSingleObject(c.proc, 2000);
+    {
+        std::lock_guard<std::mutex> lk(h->connMu);
+        h->hProcess = nullptr;
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(c.proc, &code);
+    err = drainErr(c.err);
+    CloseHandle(c.out);
+    CloseHandle(c.err);
+    CloseHandle(c.proc);
+    logf(L"[%s] exit=%lu stderr=%s", h->target.c_str(), code, err.c_str());
+    return code;
+}
+
+inline bool deployAgent(Host* h, std::wstring& err) {
+    // Agents from older builds would otherwise pile up in the remote %TEMP%.
+    // (cmd syntax; if the remote default shell is something else this simply fails.)
+    std::wstring ignored;
+    runTool(h, std::wstring(L"ssh.exe -T ") + kSshOpts + h->sshPort(L"-p") + L" -- " + h->target +
+                   L" \"del /q AppData\\Local\\Temp\\farsight-agent-*.exe\"",
+            nullptr, 15000, ignored);
+    if (h->quit) return false;
+    std::wstring cmd = std::wstring(L"scp.exe -q ") + kSshOpts + h->sshPort(L"-P") + L" -- " + g_agentName + L" " + h->target +
+                       L":AppData/Local/Temp/" + g_agentName;
+    return runTool(h, cmd, g_agentDir.c_str(), 60000, err) == 0;
+}
+
+// ------------------------------------------------------------------ WinRM ----
+// Fallback for machines without an SSH server. PowerShell remoting does the
+// work: a hidden powershell.exe opens a session, copies the agent if needed and
+// runs it with --agent-text. A remoting pipeline carries text, not bytes, so
+// the agent writes one base64 line per frame and this side decodes them.
+// Lines beginning "!FS " are status/errors from the script itself.
+
+inline std::wstring appDir() {
+    // FARSIGHT_DATA=<folder> keeps the machine list, settings and sign-ins
+    // somewhere else (portable use, or a test run beside a live copy).
+    wchar_t over[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"FARSIGHT_DATA", over, MAX_PATH);
+    if (n && n < MAX_PATH) {
+        CreateDirectoryW(over, nullptr);
+        return std::wstring(over) + L"\\";
+    }
+    PWSTR p = nullptr;
+    std::wstring dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) {
+        dir = p;
+        CoTaskMemFree(p);
+    }
+    dir += L"\\Farsight";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\";
+}
+
+// Saved WinRM sign-in for a machine: line 1 the user name, line 2 the password
+// protected with DPAPI for this Windows account (the same format PowerShell's
+// ConvertFrom-SecureString produces, so the script can load it directly).
+inline std::wstring credFile(const std::wstring& computer) {
+    std::wstring safe;
+    for (wchar_t ch : computer) safe += (iswalnum(ch) || ch == L'.' || ch == L'-' || ch == L'_') ? ch : L'_';
+    return appDir() + L"signin-" + safe + L".txt";
+}
+
+inline std::wstring psQuote(const std::wstring& s) {
+    std::wstring o = L"'";
+    for (wchar_t ch : s) {
+        if (ch == L'\'') o += L"''"; else o += ch;
+    }
+    return o + L"'";
+}
+
+inline std::wstring base64Wide(const std::wstring& s) {
+    static const wchar_t tbl[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const uint8_t* in = reinterpret_cast<const uint8_t*>(s.data());
+    size_t n = s.size() * sizeof(wchar_t), i = 0;
+    std::wstring out;
+    out.reserve((n + 2) / 3 * 4);
+    for (; i + 2 < n; i += 3) {
+        uint32_t v = (in[i] << 16) | (in[i + 1] << 8) | in[i + 2];
+        out += tbl[v >> 18]; out += tbl[(v >> 12) & 63]; out += tbl[(v >> 6) & 63]; out += tbl[v & 63];
+    }
+    if (i + 1 == n) {
+        uint32_t v = in[i] << 16;
+        out += tbl[v >> 18]; out += tbl[(v >> 12) & 63]; out += L"==";
+    } else if (i + 2 == n) {
+        uint32_t v = (in[i] << 16) | (in[i + 1] << 8);
+        out += tbl[v >> 18]; out += tbl[(v >> 12) & 63]; out += tbl[(v >> 6) & 63]; out += L'=';
+    }
+    return out;
+}
+
+inline bool base64Decode(const char* s, size_t n, std::vector<uint8_t>& out) {
+    out.clear();
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        int v;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+') v = 62;
+        else if (c == '/') v = 63;
+        else if (c == '=') break;
+        else return false;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>(acc >> bits));
+        }
+    }
+    return true;
+}
+
+inline std::wstring psCommandLine(const std::wstring& script) {
+    return L"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text "
+           L"-EncodedCommand " + base64Wide(script);
+}
+
+// Script prelude shared by every WinRM action: open a session to the machine,
+// with the saved sign-in if there is one, else as the current Windows user.
+inline std::wstring winrmPrelude(const std::wstring& computer, int port = 0) {
+    return std::wstring(
+               L"$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';"
+               L"function Fail($k,$m){[Console]::Out.WriteLine('!FS '+$k+' '+(([string]$m -replace '\\s+',' ').Trim()));exit 1};"
+               L"$cn=") + psQuote(computer) + L";$cf=" + psQuote(credFile(computer)) +
+           L";$cred=$null;"
+           L"if(Test-Path -LiteralPath $cf){try{$l=@(Get-Content -LiteralPath $cf);"
+           L"$cred=New-Object Management.Automation.PSCredential($l[0],(ConvertTo-SecureString $l[1]))}"
+           L"catch{Fail 'cred' $_.Exception.Message}};"
+           L"$pa=@{ComputerName=$cn;SessionOption=(New-PSSessionOption -OpenTimeout 8000)};"
+           L"if($cred){$pa.Credential=$cred};" +
+           (port ? L"$pa.Port=" + std::to_wstring(port) + L";" : std::wstring()) +
+           L"try{$s=New-PSSession @pa}"
+           L"catch{$m=$_.Exception.Message;$k='connect';"
+           L"if($m -match 'Access is denied|Logon failure|user name or password|credentials'){$k='auth'}"
+           L"if($m -match 'TrustedHosts'){$k='trust'};Fail $k $m};";
+}
+
+inline std::wstring winrmFriendly(const std::wstring& kind, const std::wstring& msg, const std::wstring& computer) {
+    if (kind == L"trust")
+        return L"WinRM: this PC does not trust " + computer + L" yet \x2013 right-click the machine, Trust for WinRM";
+    if (kind == L"auth") return L"WinRM: access denied \x2013 right-click the machine and choose Sign in";
+    if (kind == L"cred") return L"WinRM: the saved sign-in could not be read \x2013 sign in again";
+    std::wstring m = msg;
+    // PowerShell's connection errors lead with boilerplate; keep the part that says why.
+    const std::wstring lead = L"failed with the following error message : ";
+    size_t p = m.find(lead);
+    if (p != std::wstring::npos) m = m.substr(p + lead.size());
+    size_t dot = m.find(L". ");
+    if (dot != std::wstring::npos && dot > 20) m.resize(dot + 1);
+    if (m.size() > 150) m.resize(150);
+    return L"WinRM: " + (m.empty() ? std::wstring(L"could not connect") : m);
+}
+
+// The whole remote session: open it, make sure the agent is there, run it and
+// pass its output lines straight through.
+inline std::wstring winrmSessionScript(const std::wstring& computer, int interval, int port = 0) {
+    return winrmPrelude(computer, port) +
+           L"$rp=Invoke-Command -Session $s -ScriptBlock{Join-Path $env:TEMP " + psQuote(g_agentName) + L"};"
+           L"$have=Invoke-Command -Session $s -ScriptBlock{param($p)Test-Path -LiteralPath $p} -ArgumentList $rp;"
+           L"if(-not $have){[Console]::Out.WriteLine('!FS state copying');"
+           L"try{Invoke-Command -Session $s -ScriptBlock{Get-ChildItem (Join-Path $env:TEMP 'farsight-agent-*.exe') "
+           L"-ErrorAction SilentlyContinue|Remove-Item -Force -ErrorAction SilentlyContinue};"
+           L"Copy-Item -LiteralPath " + psQuote(g_agentPath) + L" -Destination $rp -ToSession $s -Force}"
+           L"catch{Fail 'copy' $_.Exception.Message}};"
+           L"try{Invoke-Command -Session $s -ScriptBlock{param($p,$ms)& $p --agent-text $ms} -ArgumentList $rp," +
+           std::to_wstring(interval) + L"|ForEach-Object{[Console]::Out.WriteLine($_)}}"
+           L"catch{Fail 'run' $_.Exception.Message};"
+           L"Fail 'ended' 'The remote session ended'";
+}
+
+inline SessionEnd runSessionWinRm(Host* h, std::wstring& err) {
+    int interval = g_intervalMs.load();
+    std::wstring computer = h->computer();
+    std::wstring script;
+    wchar_t fake[64];
+    if (GetEnvironmentVariableW(L"FARSIGHT_WINRM_FAKE", fake, 64) && _wcsicmp(fake, computer.c_str()) == 0) {
+        // Test hook (FARSIGHT_WINRM_FAKE=<machine name>): same PowerShell
+        // hosting and text pipeline for that entry, but the agent runs on this
+        // PC instead of inside a remoting session.
+        script = L"$ProgressPreference='SilentlyContinue';& " + psQuote(g_agentPath) + L" --agent-text " +
+                 std::to_wstring(interval) + L"|ForEach-Object{[Console]::Out.WriteLine($_)}";
+    } else {
+        script = winrmSessionScript(computer, interval, h->winrmPort());
+    }
+    Child c;
+    logf(L"[%s] winrm session (%d ms) to %s", h->target.c_str(), interval, computer.c_str());
+    if (!spawn(psCommandLine(script), c, nullptr)) {
+        err = L"WinRM: could not start powershell.exe";
+        return SessionEnd::WinRmFailed;
+    }
+    {
+        std::lock_guard<std::mutex> lk(h->connMu);
+        h->hProcess = c.proc;
+        h->hStdin = nullptr;   // no command channel on this transport
+        h->sentInterval = interval;
+    }
+    CloseHandle(c.in);
+
+    bool gotHello = false, restart = false;
+    std::wstring kind, message;
+    std::string pending;
+    std::vector<uint8_t> frame;
+    char buf[16384];
+    for (bool open = true; open && !restart;) {
+        DWORD got = 0;
+        if (!ReadFile(c.out, buf, sizeof(buf), &got, nullptr) || got == 0) break;
+        pending.append(buf, got);
+        size_t start = 0;
+        for (size_t nl; (nl = pending.find('\n', start)) != std::string::npos; start = nl + 1) {
+            size_t len = nl - start;
+            while (len && (pending[start + len - 1] == '\r' || pending[start + len - 1] == ' ')) len--;
+            const char* line = pending.data() + start;
+            if (len >= 4 && memcmp(line, "!FS ", 4) == 0) {
+                std::wstring rest = widen(std::string(line + 4, len - 4));
+                size_t sp = rest.find(L' ');
+                std::wstring k = rest.substr(0, sp);
+                if (k == L"state") {
+                    h->setState(HostState::Deploying, L"Copying agent over WinRM");
+                } else {
+                    kind = k;
+                    message = sp == std::wstring::npos ? L"" : rest.substr(sp + 1);
+                }
+                continue;
+            }
+            if (len < 16 || !base64Decode(line, len, frame) || frame.size() < sizeof(proto::FrameHdr)) continue;
+            proto::FrameHdr hdr;
+            memcpy(&hdr, frame.data(), sizeof(hdr));
+            if (hdr.magic != proto::MAGIC || hdr.version != proto::VERSION ||
+                hdr.len != frame.size() - sizeof(hdr))
+                continue;
+            double arrival = nowSec();
+            proto::Reader r(frame.data() + sizeof(hdr), hdr.len);
+            if (hdr.type == proto::F_HELLO) {
+                proto::Hello hello;
+                if (!proto::decode(r, hello)) continue;
+                logf(L"[%s] hello from %s over WinRM", h->target.c_str(), widen(hello.host).c_str());
+                h->active = Transport::WinRm;
+                h->onHello(hello);
+                gotHello = true;
+            } else if (hdr.type == proto::F_FAST) {
+                proto::Fast f;
+                if (proto::decode(r, f)) h->onFast(std::move(f), arrival);
+                // No stdin here, so a new sample rate means a new session.
+                if (g_intervalMs.load() != interval) { restart = true; break; }
+            } else if (hdr.type == proto::F_SLOW) {
+                proto::Slow s;
+                if (proto::decode(r, s)) h->onSlow(s);
+            }
+        }
+        pending.erase(0, start);
+        if (pending.size() > (4u << 20)) pending.clear();   // not line-shaped output; drop it
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(h->connMu);
+        h->hProcess = nullptr;
+    }
+    if (restart || WaitForSingleObject(c.proc, 1500) != WAIT_OBJECT_0) {
+        TerminateProcess(c.proc, 1);
+        WaitForSingleObject(c.proc, 2000);
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(c.proc, &code);
+    std::wstring stderrText = drainErr(c.err);
+    CloseHandle(c.out);
+    CloseHandle(c.err);
+    CloseHandle(c.proc);
+    logf(L"[%s] winrm session ended: hello=%d exit=%lu kind=%s msg=%s stderr=%s", h->target.c_str(),
+         gotHello ? 1 : 0, code, kind.c_str(), message.c_str(), stderrText.c_str());
+
+    if (h->quit) return SessionEnd::Quit;
+    if (restart) return SessionEnd::Restart;
+    if (gotHello) return SessionEnd::WasOnline;
+    err = winrmFriendly(kind, message.empty() ? stderrText : message, computer);
+    return SessionEnd::WinRmFailed;
+}
+
+// One-off WinRM action that must not block the UI or outlive-check the host.
+inline void winrmDetached(const std::wstring& computer, int port, const std::wstring& body) {
+    std::wstring cmd = psCommandLine(winrmPrelude(computer, port) + body + L";Remove-PSSession $s");
+    std::thread([cmd] {
+        Child c;
+        if (!spawn(cmd, c, nullptr)) return;
+        CloseHandle(c.in);
+        if (WaitForSingleObject(c.proc, 30000) != WAIT_OBJECT_0) TerminateProcess(c.proc, 1);
+        CloseHandle(c.out);
+        CloseHandle(c.err);
+        CloseHandle(c.proc);
+    }).detach();
+}
+
+inline void Host::kill(uint32_t pid) {
+    if (local) {
+        Collector::killProcess(pid);
+    } else if (active.load() == Transport::WinRm) {
+        winrmDetached(computer(), winrmPort(), L"Invoke-Command -Session $s -ScriptBlock{param($i)Stop-Process -Id $i -Force} "
+                                  L"-ArgumentList " + std::to_wstring(pid));
+    } else {
+        send("kill " + std::to_string(pid));
+    }
+}
+
+inline void remoteLoop(Host* h) {
+    int fails = 0;
+    bool deployed = false;
+    Transport cur = h->pref.load() == Transport::WinRm ? Transport::WinRm : Transport::Ssh;
+    std::wstring sshErr;
+    auto backoff = [&] { WaitForSingleObject(h->wake, std::min(15000, 2000 << std::min(fails - 1, 3))); };
+
+    while (!h->quit) {
+        Transport pref = h->pref.load();
+        if (pref != Transport::Auto) cur = pref;
+        if (fails == 0)
+            h->setState(HostState::Connecting, cur == Transport::WinRm ? L"Connecting over WinRM" : L"Connecting");
+        std::wstring err;
+
+        if (cur == Transport::WinRm) {
+            SessionEnd e = runSessionWinRm(h, err);
+            if (e == SessionEnd::Quit) break;
+            if (e == SessionEnd::Restart) continue;
+            if (e == SessionEnd::WasOnline) {
+                fails = 0;
+                h->setState(HostState::Offline, L"Connection lost \x2013 reconnecting");
+                WaitForSingleObject(h->wake, 1000);
+                continue;
+            }
+            fails++;
+            if (pref == Transport::Auto) {
+                // Both ways failed this round; say why for each and start over with SSH.
+                h->setState(HostState::Offline,
+                            L"SSH: " + (sshErr.empty() ? std::wstring(L"unreachable") : sshErr) + L"   \x00B7   " + err);
+                cur = Transport::Ssh;
+            } else {
+                h->setState(HostState::Offline, err);
+            }
+            backoff();
+            continue;
+        }
+
+        SessionEnd e = runSession(h, err);
+        if (e == SessionEnd::Quit) break;
+        if (e == SessionEnd::WasOnline) {
+            fails = 0;
+            deployed = false;
+            h->setState(HostState::Offline, L"Connection lost \x2013 reconnecting");
+            WaitForSingleObject(h->wake, 1000);
+            continue;
+        }
+        if (e == SessionEnd::AgentMissing && !deployed) {
+            h->setState(HostState::Deploying, L"Copying agent");
+            std::wstring derr;
+            if (deployAgent(h, derr)) {
+                deployed = true;
+                continue;
+            }
+            if (h->quit) break;
+            err = derr.empty() ? L"Could not copy the agent over scp" : derr;
+        } else if (e == SessionEnd::AgentMissing && err.empty()) {
+            err = L"Agent did not start";
+        }
+        deployed = false;
+        // A name that does not resolve will not resolve for WinRM either.
+        bool noSuchHost = err.find(L"Could not resolve hostname") != std::wstring::npos;
+        if (e == SessionEnd::SshFailed && pref == Transport::Auto && !noSuchHost) {
+            // No SSH on that machine (or no key for it): try WinRM before giving up this round.
+            sshErr = err;
+            cur = Transport::WinRm;
+            if (fails == 0) h->setState(HostState::Connecting, L"No SSH \x2013 trying WinRM");
+            continue;
+        }
+        fails++;
+        h->setState(HostState::Offline, err.empty() ? L"Unreachable" : err);
+        backoff();
+    }
+}
+
+inline void localLoop(Host* h) {
+    Collector c;
+    proto::Hello hello = c.hello();
+    h->onHello(hello);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+    h->slowTh = std::thread([h, &c] {
+        proto::Slow s;
+        while (!h->quit) {
+            c.sampleSlow(s);
+            h->onSlow(s);
+            for (int i = 0; i < 10 && !h->quit; i++) Sleep(100);
+        }
+    });
+
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+    proto::Fast f;
+    c.sampleFast(f);
+    double next = nowSec();
+    while (!h->quit) {
+        next += g_intervalMs.load() / 1000.0;
+        double wait = next - nowSec();
+        if (wait < -1.0) { next = nowSec(); wait = 0; }
+        if (wait > 0) {
+            LARGE_INTEGER due;
+            due.QuadPart = -static_cast<LONGLONG>(wait * 1e7);
+            if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+                WaitForSingleObject(timer, 1000);
+            else
+                Sleep(static_cast<DWORD>(wait * 1000));
+        }
+        c.sampleFast(f);
+        proto::Fast copy = f;
+        h->onFast(std::move(copy), nowSec());
+    }
+    if (timer) CloseHandle(timer);
+    h->slowTh.join();
+}
+
+// ---------------------------------------------------------------- hosts ----
+inline int g_nextHostId = 1;
+
+inline bool validTarget(const std::wstring& s) {
+    if (s.empty() || s.size() > 200 || s[0] == L'-') return false;
+    for (wchar_t ch : s) {
+        bool ok = (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9') ||
+                  ch == L'.' || ch == L'-' || ch == L'_' || ch == L'@';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// A machine is written as "host", "user@host", or with the transport pinned:
+// "ssh:host" / "winrm:host". Returns false if the name part is not acceptable.
+inline bool parseSpec(const std::wstring& spec, Transport& pref, std::wstring& target, int& port) {
+    pref = Transport::Auto;
+    port = 0;
+    target = spec;
+    if (spec.size() > 6 && _wcsnicmp(spec.c_str(), L"winrm:", 6) == 0) {
+        pref = Transport::WinRm;
+        target = spec.substr(6);
+    } else if (spec.size() > 4 && _wcsnicmp(spec.c_str(), L"ssh:", 4) == 0) {
+        pref = Transport::Ssh;
+        target = spec.substr(4);
+    }
+    size_t colon = target.rfind(L':');
+    if (colon != std::wstring::npos) {
+        std::wstring digits = target.substr(colon + 1);
+        if (digits.empty() || digits.size() > 5) return false;
+        for (wchar_t ch : digits)
+            if (ch < L'0' || ch > L'9') return false;
+        port = _wtoi(digits.c_str());
+        if (port < 1 || port > 65535) return false;
+        target.resize(colon);
+    }
+    return validTarget(target);
+}
+
+inline std::wstring specOf(const Host& h) {
+    Transport p = h.pref.load();
+    return (p == Transport::WinRm ? L"winrm:" : p == Transport::Ssh ? L"ssh:" : L"") + h.target +
+           (h.port ? L":" + std::to_wstring(h.port) : std::wstring());
+}
+
+inline Host* addHost(const std::wstring& spec, bool local) {
+    auto h = std::make_unique<Host>();
+    Host* raw = h.get();
+    Transport pref = Transport::Auto;
+    std::wstring target = spec;
+    int port = 0;
+    if (!local) parseSpec(spec, pref, target, port);
+    h->target = target;
+    h->port = port;
+    h->pref = pref;
+    h->local = local;
+    h->name = local ? L"This PC" : h->computer();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        h->id = g_nextHostId++;
+        g_hosts.push_back(std::move(h));
+    }
+    raw->th = std::thread(local ? localLoop : remoteLoop, raw);
+    return raw;
+}
+
+inline void removeHost(int id) {
+    std::unique_ptr<Host> victim;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto it = g_hosts.begin(); it != g_hosts.end(); ++it) {
+            if ((*it)->id == id && !(*it)->local) {
+                victim = std::move(*it);
+                g_hosts.erase(it);
+                break;
+            }
+        }
+    }
+    if (victim) victim->stop();
+}
+
+inline std::wstring hostsFile() { return appDir() + L"hosts.txt"; }
+
+inline bool readText(const std::wstring& path, std::string& out) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got) {
+        out.append(buf, got);
+        if (out.size() > (1 << 20)) break;
+    }
+    CloseHandle(f);
+    return true;
+}
+
+inline void saveHosts() {
+    if (g_demo) return;   // demo machines are not the user's list
+    std::string text =
+        "# Farsight machines, one per line: host, user@host or host:port.\r\n"
+        "# SSH is tried first, then WinRM. Prefix with ssh: or winrm: to pin one.\r\n";
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& h : g_hosts)
+            if (!h->local) text += narrow(specOf(*h)) + "\r\n";
+    }
+    HANDLE f = CreateFileW(hostsFile().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &wr, nullptr);
+    CloseHandle(f);
+}
+
+// hosts.txt if it exists; otherwise seed the list from the Host entries in ~/.ssh/config.
+inline std::vector<std::wstring> loadHostList() {
+    std::vector<std::wstring> out;
+    auto add = [&](const std::string& s) {
+        std::wstring w = widen(s), bare;
+        Transport t;
+        int port;
+        if (!parseSpec(w, t, bare, port)) return;
+        for (auto& o : out)
+            if (_wcsicmp(o.c_str(), w.c_str()) == 0) return;
+        out.push_back(w);
+    };
+    auto lines = [](const std::string& text) {
+        std::vector<std::string> v;
+        size_t pos = 0;
+        while (pos <= text.size()) {
+            size_t e = text.find('\n', pos);
+            if (e == std::string::npos) e = text.size();
+            std::string line = text.substr(pos, e - pos);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+            size_t i = line.find_first_not_of(" \t");
+            v.push_back(i == std::string::npos ? std::string() : line.substr(i));
+            pos = e + 1;
+        }
+        return v;
+    };
+
+    std::string text;
+    if (readText(hostsFile(), text)) {
+        for (auto& l : lines(text))
+            if (!l.empty() && l[0] != '#') add(l);
+        return out;
+    }
+    wchar_t home[MAX_PATH];
+    if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH) && readText(std::wstring(home) + L"\\.ssh\\config", text)) {
+        for (auto& l : lines(text)) {
+            if (l.size() < 6 || _strnicmp(l.c_str(), "host", 4) != 0 || (l[4] != ' ' && l[4] != '\t')) continue;
+            size_t pos = 4;
+            while (pos < l.size()) {
+                size_t s = l.find_first_not_of(" \t", pos);
+                if (s == std::string::npos) break;
+                size_t e = l.find_first_of(" \t", s);
+                if (e == std::string::npos) e = l.size();
+                std::string tok = l.substr(s, e - s);
+                if (tok.find_first_of("*?!") == std::string::npos) add(tok);
+                pos = e;
+            }
+        }
+    }
+    return out;
+}
+
+// Unpack the embedded agent next to %TEMP% so scp can ship it. The file name
+// carries a content hash, so a rebuilt viewer deploys a fresh agent on its own.
+inline bool prepareAgent() {
+    HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(AGENT_RESOURCE_ID), RT_RCDATA);
+    if (!res) return false;
+    HGLOBAL g = LoadResource(nullptr, res);
+    const uint8_t* data = static_cast<const uint8_t*>(LockResource(g));
+    DWORD size = SizeofResource(nullptr, res);
+    if (!data || !size) return false;
+    uint64_t hash = 1469598103934665603ull;
+    for (DWORD i = 0; i < size; i++) hash = (hash ^ data[i]) * 1099511628211ull;
+    wchar_t name[64];
+    swprintf_s(name, L"farsight-agent-%08x.exe", static_cast<uint32_t>(hash ^ (hash >> 32)));
+    wchar_t tmp[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, tmp);
+    if (!n || n >= MAX_PATH) return false;
+    g_agentDir = tmp;
+    g_agentName = name;
+    g_agentPath = g_agentDir + name;
+
+    // Drop copies unpacked by earlier builds, once they are old enough that no
+    // other running copy of the viewer can still need them.
+    FILETIME nowFt;
+    GetSystemTimeAsFileTime(&nowFt);
+    ULONGLONG nowT = (ULONGLONG(nowFt.dwHighDateTime) << 32) | nowFt.dwLowDateTime;
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW((g_agentDir + L"farsight-agent-*.exe").c_str(), &fd);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            ULONGLONG t = (ULONGLONG(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            bool old = nowT > t && nowT - t > 7ull * 24 * 3600 * 10000000ull;
+            if (old && _wcsicmp(fd.cFileName, name) != 0) DeleteFileW((g_agentDir + fd.cFileName).c_str());
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(g_agentPath.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeLow == size) return true;
+    HANDLE f = CreateFileW(g_agentPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(f, data, size, &wr, nullptr);
+    CloseHandle(f);
+    return ok && wr == size;
+}
+
+inline void initJob() {
+    g_job = CreateJobObjectW(nullptr, nullptr);
+    if (!g_job) return;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(g_job, JobObjectExtendedLimitInformation, &info, sizeof(info));
+}

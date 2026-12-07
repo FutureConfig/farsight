@@ -1,0 +1,10 @@
+# build output
+build/
+*.obj
+*.pdb
+*.res
+*.ilk
+
+# Screenshot taken on a real machine: it shows that PC's host names and
+# process list. Replace it with a sanitised capture before tracking one.
+docs/preview.png

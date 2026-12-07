@@ -1,0 +1,248 @@
+// Farsight wire protocol: shared by the agent (collector side) and the viewer.
+// Frames are [magic u32][type u16][version u16][payload length u32][payload].
+// Both ends are built from this same header, so the encoding is simply
+// little-endian PODs and length-prefixed UTF-8 strings.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace proto {
+
+constexpr uint32_t MAGIC = 0x54485346;   // "FSHT"
+constexpr uint16_t VERSION = 3;
+constexpr uint32_t MAX_PAYLOAD = 8u << 20;
+
+enum FrameType : uint16_t { F_HELLO = 1, F_FAST = 2, F_SLOW = 3 };
+
+#pragma pack(push, 1)
+struct FrameHdr {
+    uint32_t magic;
+    uint16_t type;
+    uint16_t version;
+    uint32_t len;
+};
+#pragma pack(pop)
+
+struct Writer {
+    std::vector<uint8_t> b;
+    template <class T> void put(const T& v) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+        b.insert(b.end(), p, p + sizeof(T));
+    }
+    void str(const std::string& s) {
+        put<uint16_t>(static_cast<uint16_t>(s.size() > 65535 ? 65535 : s.size()));
+        b.insert(b.end(), s.begin(), s.begin() + (s.size() > 65535 ? 65535 : s.size()));
+    }
+    template <class T> void vec(const std::vector<T>& v) {
+        put<uint16_t>(static_cast<uint16_t>(v.size()));
+        for (const T& x : v) put(x);
+    }
+};
+
+struct Reader {
+    const uint8_t* p;
+    const uint8_t* e;
+    bool ok = true;
+    Reader(const uint8_t* data, size_t n) : p(data), e(data + n) {}
+    template <class T> T get() {
+        T v{};
+        if (!ok || static_cast<size_t>(e - p) < sizeof(T)) { ok = false; return v; }
+        memcpy(&v, p, sizeof(T));
+        p += sizeof(T);
+        return v;
+    }
+    std::string str() {
+        uint16_t n = get<uint16_t>();
+        if (!ok || static_cast<size_t>(e - p) < n) { ok = false; return {}; }
+        std::string s(reinterpret_cast<const char*>(p), n);
+        p += n;
+        return s;
+    }
+    template <class T> std::vector<T> vec() {
+        uint16_t n = get<uint16_t>();
+        std::vector<T> v;
+        if (!ok || static_cast<size_t>(e - p) < n * sizeof(T)) { ok = false; return v; }
+        v.resize(n);
+        if (n) memcpy(v.data(), p, n * sizeof(T));
+        p += n * sizeof(T);
+        return v;
+    }
+};
+
+// ---------------------------------------------------------------- hello ----
+struct GpuInfo {
+    std::string name;
+    uint64_t dedicatedTotal = 0;
+    uint64_t sharedTotal = 0;
+    std::vector<std::string> engines;   // one per GPU node, e.g. "3D", "Video Decode"
+};
+
+struct Hello {
+    std::string host, os, cpu;
+    uint32_t logical = 0, cores = 0;
+    uint64_t ramTotal = 0;
+    uint32_t intervalMs = 0;
+    std::vector<GpuInfo> gpus;
+    std::vector<std::string> disks;     // "Disk 0 · Samsung 990 PRO (C:)"
+};
+
+inline void encode(Writer& w, const Hello& h) {
+    w.str(h.host); w.str(h.os); w.str(h.cpu);
+    w.put(h.logical); w.put(h.cores); w.put(h.ramTotal); w.put(h.intervalMs);
+    w.put<uint16_t>(static_cast<uint16_t>(h.gpus.size()));
+    for (auto& g : h.gpus) {
+        w.str(g.name); w.put(g.dedicatedTotal); w.put(g.sharedTotal);
+        w.put<uint16_t>(static_cast<uint16_t>(g.engines.size()));
+        for (auto& e : g.engines) w.str(e);
+    }
+    w.put<uint16_t>(static_cast<uint16_t>(h.disks.size()));
+    for (auto& d : h.disks) w.str(d);
+}
+
+inline bool decode(Reader& r, Hello& h) {
+    h.host = r.str(); h.os = r.str(); h.cpu = r.str();
+    h.logical = r.get<uint32_t>(); h.cores = r.get<uint32_t>();
+    h.ramTotal = r.get<uint64_t>(); h.intervalMs = r.get<uint32_t>();
+    uint16_t ng = r.get<uint16_t>();
+    h.gpus.clear();
+    for (uint16_t i = 0; i < ng && r.ok; i++) {
+        GpuInfo g;
+        g.name = r.str(); g.dedicatedTotal = r.get<uint64_t>(); g.sharedTotal = r.get<uint64_t>();
+        uint16_t ne = r.get<uint16_t>();
+        for (uint16_t k = 0; k < ne && r.ok; k++) g.engines.push_back(r.str());
+        h.gpus.push_back(std::move(g));
+    }
+    uint16_t nd = r.get<uint16_t>();
+    h.disks.clear();
+    for (uint16_t i = 0; i < nd && r.ok; i++) h.disks.push_back(r.str());
+    return r.ok;
+}
+
+// ----------------------------------------------------------------- fast ----
+struct GpuSample {
+    float util = 0;           // busiest engine, percent
+    float temp = -1;          // Celsius, <0 when the driver does not report it
+    float power = -1;         // percent of rated power, <0 when not reported
+    uint32_t fanRpm = 0;
+    uint64_t dedicatedUsed = 0;
+    uint64_t sharedUsed = 0;
+    std::vector<float> engines;   // percent per node, parallel to GpuInfo::engines
+};
+
+struct DiskSample {
+    float readBps = 0, writeBps = 0, active = 0;
+};
+
+struct Fast {
+    uint64_t tUs = 0;             // agent monotonic clock, microseconds
+    float cpu = 0;                // total utilisation, percent
+    float cpuKernel = 0;          // kernel share of the total, percent
+    std::vector<float> cores;     // per logical processor, percent
+    uint64_t memTotal = 0, memAvail = 0, commitUsed = 0, commitLimit = 0, cached = 0;
+    std::vector<GpuSample> gpus;
+    std::vector<DiskSample> disks;
+    float netRx = 0, netTx = 0;   // bytes/sec summed over physical adapters
+};
+
+inline void encode(Writer& w, const Fast& f) {
+    w.put(f.tUs); w.put(f.cpu); w.put(f.cpuKernel); w.vec(f.cores);
+    w.put(f.memTotal); w.put(f.memAvail); w.put(f.commitUsed); w.put(f.commitLimit); w.put(f.cached);
+    w.put<uint16_t>(static_cast<uint16_t>(f.gpus.size()));
+    for (auto& g : f.gpus) {
+        w.put(g.util); w.put(g.temp); w.put(g.power); w.put(g.fanRpm);
+        w.put(g.dedicatedUsed); w.put(g.sharedUsed); w.vec(g.engines);
+    }
+    w.vec(f.disks);
+    w.put(f.netRx); w.put(f.netTx);
+}
+
+inline bool decode(Reader& r, Fast& f) {
+    f.tUs = r.get<uint64_t>(); f.cpu = r.get<float>(); f.cpuKernel = r.get<float>();
+    f.cores = r.vec<float>();
+    f.memTotal = r.get<uint64_t>(); f.memAvail = r.get<uint64_t>();
+    f.commitUsed = r.get<uint64_t>(); f.commitLimit = r.get<uint64_t>(); f.cached = r.get<uint64_t>();
+    uint16_t ng = r.get<uint16_t>();
+    f.gpus.clear();
+    for (uint16_t i = 0; i < ng && r.ok; i++) {
+        GpuSample g;
+        g.util = r.get<float>(); g.temp = r.get<float>(); g.power = r.get<float>();
+        g.fanRpm = r.get<uint32_t>();
+        g.dedicatedUsed = r.get<uint64_t>(); g.sharedUsed = r.get<uint64_t>();
+        g.engines = r.vec<float>();
+        f.gpus.push_back(std::move(g));
+    }
+    f.disks = r.vec<DiskSample>();
+    f.netRx = r.get<float>(); f.netTx = r.get<float>();
+    return r.ok;
+}
+
+// ----------------------------------------------------------------- slow ----
+struct Proc {
+    uint32_t pid = 0;
+    uint32_t threads = 0;
+    float cpu = 0;        // percent of the whole machine
+    float gpu = 0;        // percent of the busiest engine it touches
+    float ioBps = 0;      // read + write bytes/sec
+    uint64_t mem = 0;     // private working set
+    std::string name;
+};
+
+struct Volume {
+    std::string name;     // "C:"
+    uint64_t total = 0, free = 0;
+};
+
+struct Slow {
+    uint64_t uptimeMs = 0;
+    uint32_t nproc = 0, nthreads = 0, nhandles = 0;
+    std::vector<Proc> procs;
+    std::vector<Volume> vols;
+};
+
+inline void encode(Writer& w, const Slow& s) {
+    w.put(s.uptimeMs); w.put(s.nproc); w.put(s.nthreads); w.put(s.nhandles);
+    w.put<uint32_t>(static_cast<uint32_t>(s.procs.size()));
+    for (auto& p : s.procs) {
+        w.put(p.pid); w.put(p.threads); w.put(p.cpu); w.put(p.gpu); w.put(p.ioBps); w.put(p.mem);
+        w.str(p.name);
+    }
+    w.put<uint16_t>(static_cast<uint16_t>(s.vols.size()));
+    for (auto& v : s.vols) { w.str(v.name); w.put(v.total); w.put(v.free); }
+}
+
+inline bool decode(Reader& r, Slow& s) {
+    s.uptimeMs = r.get<uint64_t>(); s.nproc = r.get<uint32_t>();
+    s.nthreads = r.get<uint32_t>(); s.nhandles = r.get<uint32_t>();
+    uint32_t np = r.get<uint32_t>();
+    s.procs.clear();
+    for (uint32_t i = 0; i < np && r.ok; i++) {
+        Proc p;
+        p.pid = r.get<uint32_t>(); p.threads = r.get<uint32_t>();
+        p.cpu = r.get<float>(); p.gpu = r.get<float>(); p.ioBps = r.get<float>();
+        p.mem = r.get<uint64_t>(); p.name = r.str();
+        s.procs.push_back(std::move(p));
+    }
+    uint16_t nv = r.get<uint16_t>();
+    s.vols.clear();
+    for (uint16_t i = 0; i < nv && r.ok; i++) {
+        Volume v;
+        v.name = r.str(); v.total = r.get<uint64_t>(); v.free = r.get<uint64_t>();
+        s.vols.push_back(std::move(v));
+    }
+    return r.ok;
+}
+
+template <class T>
+inline std::vector<uint8_t> frame(FrameType type, const T& body) {
+    Writer w;
+    w.put(FrameHdr{MAGIC, static_cast<uint16_t>(type), VERSION, 0});
+    encode(w, body);
+    uint32_t len = static_cast<uint32_t>(w.b.size() - sizeof(FrameHdr));
+    memcpy(w.b.data() + offsetof(FrameHdr, len), &len, sizeof(len));
+    return std::move(w.b);
+}
+
+}  // namespace proto
