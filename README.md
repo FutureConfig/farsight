@@ -53,7 +53,7 @@ missing: open it, and every machine is just *there*, moving.
 No second PC handy? Demo mode fills the app with four invented machines:
 
 ```powershell
-.\build\farsight.exe --demo
+.\farsight.exe --demo
 ```
 
 <table>
@@ -84,8 +84,14 @@ Based on each tool's own documentation at the time of writing. Corrections welco
 
 ## Get started
 
-**1. Build it.** You need the MSVC C++ build tools (Visual Studio 2022 or the
-standalone Build Tools) and a Windows 10/11 SDK.
+**1. Get it.** Download `farsight.exe` from the
+[latest release](https://github.com/mrjamesroe/farsight/releases/latest). That
+one file is the whole program; put it anywhere.
+
+The exe is not code-signed yet, so Windows SmartScreen will warn the first time
+you run it (*More info*, then *Run anyway*). If you would rather not trust a
+download, build it yourself: with the MSVC C++ build tools (Visual Studio 2022
+or the standalone Build Tools) and a Windows 10/11 SDK installed,
 
 ```powershell
 git clone https://github.com/mrjamesroe/farsight.git
@@ -93,7 +99,7 @@ cd farsight
 .\build.cmd
 ```
 
-That produces `build\farsight.exe`, which is the whole program.
+produces `build\farsight.exe`.
 
 **2. Run it.** This PC is listed straight away.
 
