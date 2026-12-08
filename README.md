@@ -111,7 +111,7 @@ Based on each tool's own documentation at the time of writing. Corrections welco
 ## Get started
 
 **1. Get it.** Download `farsight.exe` from the
-[latest release](https://github.com/mrjamesroe/farsight/releases/latest). That
+[latest release](https://github.com/FutureConfig/farsight/releases/latest). That
 one file is the whole program; put it anywhere.
 
 The exe is not code-signed yet, so Windows SmartScreen will warn the first time
@@ -120,7 +120,7 @@ download, build it yourself: with the MSVC C++ build tools (Visual Studio 2022
 or the standalone Build Tools) and a Windows 10/11 SDK installed,
 
 ```powershell
-git clone https://github.com/mrjamesroe/farsight.git
+git clone https://github.com/FutureConfig/farsight.git
 cd farsight
 .\build.cmd
 ```
