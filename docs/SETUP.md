@@ -45,7 +45,8 @@ which does the same job with options:
 # the same as the copied command
 .\Enable-FarsightTarget.ps1 -PublicKey 'ssh-ed25519 AAAA... you@VIEWER'
 
-# connect as a non-administrator account instead (graphs work; End process is limited to that user's own)
+# connect as a non-administrator account instead (graphs work; End process is limited to that user's own,
+# and the Files view, Net column, Clear standby and drive health are unavailable: Windows keeps those for administrators)
 .\Enable-FarsightTarget.ps1 -PublicKey '...' -StandardUser sam
 
 # the network is marked "Public" and you do not want to change that
@@ -91,7 +92,8 @@ In an Active Directory domain neither step is needed: Kerberos does both jobs.
 A machine written as `office-pc` or `sam@office-pc` uses SSH, then WinRM.
 `ssh:office-pc` and `winrm:office-pc` pin one. The same choice is under
 **Connect using** in the card's right-click menu, and it is saved in
-`%APPDATA%\Farsight\hosts.txt`.
+`%APPDATA%\Farsight\hosts.txt`. Once a machine is connected, the tag on its
+card says which of the two it ended up using: **SSH** or **WinRM**.
 
 ## When it does not connect
 
@@ -114,7 +116,9 @@ ssh, scp and WinRM attempt is recorded with how it ended.
 
 | Where | What | Removed by |
 | --- | --- | --- |
-| watched PC, `%TEMP%\farsight-agent-<hash>.exe` | the ~260 KB sampler; runs only during a session | delete it; older copies are cleaned up automatically |
+| watched PC, `%TEMP%\farsight-agent-<hash>.exe` | the ~450 KB sampler; runs only during a session | delete it; older copies are cleaned up automatically |
+| watched PC, event trace session `Farsight-IO-<pid>` | in memory only, while the sampler runs as an administrator; feeds the Files view and Net column | stops with the sampler; if the sampler was killed, the next session or a reboot clears it, or `logman stop Farsight-IO-<pid> -ets` (elevated; `logman query -ets` lists the name) |
+| watched PC with an AMD RAID device in use and RAIDXpert2 installed | nothing is left behind: the sampler, as an administrator, runs RAIDXpert2's own `rcadm.exe -M -qa` every two minutes to read array and disk state. It is not run on any other machine | nothing to remove |
 | watched PC, `administrators_authorized_keys` | one line: the Farsight PC's public key | `Enable-FarsightTarget.ps1 -Undo -PublicKey …` |
 | Farsight PC, `%USERPROFILE%\.ssh\id_ed25519` | your SSH key (only created if you had none) | delete the two `id_ed25519*` files |
 | Farsight PC, `%APPDATA%\Farsight\` | machine list, view settings, saved WinRM sign-ins | delete the folder |

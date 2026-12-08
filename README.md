@@ -14,12 +14,12 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20%7C%20Server-0078D4?logo=windows11&logoColor=white" alt="Windows 10, 11 and Server">
   <img src="https://img.shields.io/badge/C%2B%2B20-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++20, Win32 and Direct2D">
-  <img src="https://img.shields.io/badge/single%20exe-under%201%20MB-1FD5FF" alt="Single exe under 1 MB">
+  <img src="https://img.shields.io/badge/single%20exe-about%201.5%20MB-1FD5FF" alt="Single exe of about 1.5 MB">
   <img src="https://img.shields.io/badge/licence-MIT-6DFF45" alt="MIT licence">
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Farsight watching four machines. The selected one, a streaming PC, shows CPU, a per-core heat map, memory, two GPUs with separate lines for 3D, decode, encode and copy work, disk, network and a process list.">
+  <img src="docs/screenshot.png" alt="Farsight watching four machines. The selected one, a streaming PC, shows CPU, a small graph for every logical processor, memory, two GPUs with separate lines for 3D, decode, encode and copy work, disk, network and a process list.">
 </p>
 
 <p align="center"><sub>Rendered by the app itself in <code>--demo</code> mode: invented machines, synthetic load.</sub></p>
@@ -36,17 +36,31 @@ missing: open it, and every machine is just *there*, moving.
   them. Per-core CPU comes from cycle counters, so it is exact at that rate
   rather than quantised to the scheduler tick.
 - **Nothing installed on the machines you watch.** No service, no open port, no
-  tray icon. A 260 KB helper is copied to `%TEMP%` over SSH on first connect,
+  tray icon. A 450 KB helper is copied to `%TEMP%` over SSH on first connect,
   runs only while you are watching, and exits the moment you stop.
 - **The GPU, properly.** Load, VRAM and temperature for every adapter, with a
   separate line for each kind of work: 3D, compute, video decode, video encode,
   copy. You can see at a glance that the encoder is busy but 3D is idle.
+- **Who is using the disk and the network.** A Files view lists the files each
+  disk is reading and writing right now, and the process list has separate
+  columns for file I/O and network traffic, so "what is hammering the drive?"
+  and "what is uploading?" have one-glance answers.
+- **Hardware that is quietly holding the machine back.** A Health view checks
+  what never shows up as load: a graphics card or SSD running on half its PCIe
+  lanes, Resizable BAR switched off, a 2.5 GbE adapter that settled for 1 Gbps,
+  memory below its rated speed, drive wear and SMART warnings, hardware error
+  records, packets being resent and by which program. It says nothing until
+  something is wrong; then the panel concerned gets an amber chip.
+- **Arranged your way.** Every pane can be dragged somewhere else by its
+  heading, resized by the gap beside it, hidden, or stacked with another as
+  tabs. Put the Files view under the machine list and keep Processes and Health
+  side by side; the arrangement scales with the window and is remembered.
 - **Built for HDR.** A native scRGB swap chain, not a web view. Graph lines climb
   into your display's headroom as load rises, and accent colours reach beyond
   sRGB. On an SDR display it simply looks sharp.
 - **Smooth, and cheap.** Graphs scroll at your monitor's refresh rate from cached
   GPU geometry, for a fraction of a millisecond of CPU per frame.
-- **Small.** One executable under 1 MB. No installer, no runtime, no telemetry.
+- **Small.** One executable of about 1.5 MB. No installer, no runtime, no telemetry.
 
 ## See it in ten seconds
 
@@ -59,13 +73,25 @@ No second PC handy? Demo mode fills the app with four invented machines:
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshot-forge.png" alt="A 64-thread workstation with two GPUs under compute load"></td>
-    <td width="50%"><img src="docs/screenshot-add-machine.png" alt="The Add a machine panel, with a name field, a choice of SSH or WinRM, and buttons that copy a setup command"></td>
+    <td width="50%"><img src="docs/screenshot-files.png" alt="A file server with the Files view open: each file being read or written, the process responsible, and read and write rates"></td>
   </tr>
   <tr>
-    <td align="center"><sub>64 threads as a heat map, two GPUs side by side</sub></td>
-    <td align="center"><sub>Adding a machine, with the setup command one click away</sub></td>
+    <td align="center"><sub>64 threads, each with its own graph, and two GPUs side by side</sub></td>
+    <td align="center"><sub>The Files view: what the disks are reading and writing</sub></td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/screenshot-health.png" width="720" alt="The Health view for a file server: PCIe link and health for each drive, one drive in red because SMART predicts failure, network link speed and error counters, and a note that a restart is pending. The disk panel and the CPU panel carry matching chips.">
+</p>
+
+<p align="center"><sub>The Health view: one drive is about to fail and a restart is waiting; everything else is fine</sub></p>
+
+<p align="center">
+  <img src="docs/screenshot-layout.png" width="720" alt="The same window rearranged: the Files view sits under the machine list, the logical processors are drawn as a heat map, and Processes and Health share the right-hand pane as tabs.">
+</p>
+
+<p align="center"><sub>Rearranged by dragging: Files under the machine list, processors as a heat map</sub></p>
 
 ## How it compares
 
@@ -108,6 +134,10 @@ command**. Paste that into PowerShell (as administrator) on the other PC, once.
 It switches on Windows' own OpenSSH server and authorises your key; it prints
 the name to type back into Farsight. That is the entire setup.
 
+<p align="center">
+  <img src="docs/screenshot-add-machine.png" width="720" alt="The Add a machine panel, with a name field, a choice of SSH or WinRM, and buttons that copy a setup command">
+</p>
+
 Full details, the WinRM alternative, what each command changes and how to undo
 it are in **[docs/SETUP.md](docs/SETUP.md)**.
 
@@ -119,16 +149,52 @@ it are in **[docs/SETUP.md](docs/SETUP.md)**.
 | Add a machine | **+ Add machine**: a name, IP address or `user@name` (add `:port` if it is not the usual one), then Enter |
 | Remove a machine | hover its card and click **×**, or select it and press Delete; the app asks first |
 | Reconnect, choose SSH or WinRM, WinRM trust and sign-in | hover the card and click **…**, or right-click it |
+| See how a machine is connected | the **SSH** or **WinRM** tag on its card |
+| Move a pane | drag it by its heading. Drop it on the edge of another pane to sit beside it, on the middle to swap places, or on the edge of the window for a full row or column. Esc cancels |
+| Resize panes | drag the gap between them |
+| Show two lists at once | drag the **FILES** or **HEALTH** title out of the list pane, for example to the bottom of the machine list; drag it back onto a list to make it a tab again |
+| Hide a pane, or bring one back | right-click any pane, or **Settings** |
+| Go back to the original arrangement | **Settings**, then **Reset layout** |
 | Change the time window or sample rate | controls at the top right (30 s to 5 min, 2 to 20 Hz) |
 | Tune HDR intensity | click the HDR chip: off / subtle / vivid / max |
-| Inspect a moment | hover any graph |
+| Inspect a moment | hover any graph, or any processor's tile |
+| See the processors as a heat map | right-click **LOGICAL PROCESSORS**, or **Settings** |
 | Sort processes | click a column header; wheel to scroll |
+| See which files the disks are busy with | click **FILES** beside **PROCESSES**; hover a row for the full path |
+| See who is using the network | sort by the **Net** column |
 | End a process | right-click its row; the app asks first |
-| See frame time | F3 |
+| See what memory is doing | on the graph, the blue band above the in-use line is the standby cache; the bar under it splits memory into in use, modified, standby and free (hover it for what each means) |
+| Empty the standby cache | **Clear standby** under the memory graph; the app asks first |
+| Check the hardware | click **HEALTH** beside **PROCESSES**; the number beside it counts what needs a look |
+| Find out why a panel has an amber or red chip | click the chip |
+| Quieten the chips | **Settings**: warnings only, or off |
+| See the network link speed | it is beside the **NETWORK** title |
+| See frame time | F3, or **Settings** |
 
-Window position, time window, sample rate, HDR level and sort order are
-remembered in `%APPDATA%\Farsight\settings.ini`; the machine list is in
-`hosts.txt` beside it.
+The Files view, the Net column, Clear standby, drive health and the name of the
+program behind resent packets need an administrator's view of the machine.
+Remote machines set up the usual way already have it. For this PC, Farsight
+offers **Restart as administrator**; without it everything else works as before.
+
+In the Health view a green row is fine. Amber is worth a look. Some amber rows
+may be deliberate or harmless: memory below its rated speed, a network adapter
+linked slower than it can go, a restart waiting. Others cost performance: a
+device on fewer PCIe lanes than it has, adapter errors climbing, a link that
+keeps dropping, a drive near the end of its rated life. That second kind also
+puts a dot on the machine's card. Red should not wait: a drive SMART expects to
+fail, or hardware errors the machine could not correct. Every row that is not
+green says what usually causes it.
+
+Clear standby drops the file data Windows is keeping in otherwise idle memory.
+That memory already counts as available, so it does not give programs more
+room, and the machine reads those files from disk again afterwards. It is there
+for the cases where it does matter: a cold-cache benchmark, or a workload that
+stutters because the cache is not given up fast enough.
+
+Window position, the arrangement of the panes, time window, sample rate, HDR
+level and sort order are remembered in `%APPDATA%\Farsight\settings.ini`; the
+machine list is in `hosts.txt` beside it. **Settings** has a button that opens
+the folder.
 
 ### Machines that are not on your network
 
@@ -150,7 +216,7 @@ flowchart LR
     end
     subgraph them["Each watched PC"]
         S["OpenSSH server or WinRM<br/>(both ship with Windows)"]
-        A["farsight-agent.exe<br/>260 KB, in %TEMP%,<br/>alive only for the session"]
+        A["farsight-agent.exe<br/>450 KB, in %TEMP%,<br/>alive only for the session"]
         S --> A
     end
     V -- "ssh / PowerShell remoting" --> S
@@ -177,15 +243,34 @@ as `ssh:name` or `winrm:name`.
 | Metric | Source | Notes |
 | --- | --- | --- |
 | CPU per logical processor | idle cycle counters (`QueryIdleProcessorCycleTimeEx`) against the TSC | exact at any sample rate; the kernel's tick-based times are too coarse below about 250 ms and are only used for the kernel share and as a fallback |
-| Memory | `GetPerformanceInfo` | in use, commit, cache |
+| Memory | `GetPerformanceInfo`; the memory lists from `NtQuerySystemInformation`, once a second | in use, commit, and how the rest divides into modified, standby and free |
 | GPU load, VRAM, temperature | `D3DKMTQueryStatistics`, `D3DKMTQueryAdapterInfo` | the same kernel statistics Task Manager reads. Each kind of work is the busiest engine of that kind; the headline figure is the busiest engine overall. Engine queries call into the display driver (0.1 to 0.8 ms each), so busy engines are read every sample and idle ones about once a second |
 | Disk | `IOCTL_DISK_PERFORMANCE` per physical drive | read and write rate, active time |
 | Network | `GetIfEntry2` over physical adapters | |
-| Processes | `NtQuerySystemInformation`, once a second | CPU, private working set, GPU, I/O |
+| Processes | `NtQuerySystemInformation`, once a second | CPU, private working set, GPU, and I/O: the bytes a process reads and writes through file and pipe handles |
+| Network per process | kernel event trace (TCP and UDP send and receive) | needs an administrator token; bytes sent plus received, loopback included |
+| Files | kernel event trace (disk transfers, with file names) | needs an administrator token. These are transfers that reached a physical disk, credited to the process whose thread issued them. Windows writes cached data out later from the System process, and reads ahead from it, so System appears here for work done on other programs' behalf, exactly as in Resource Monitor; the file name tells you whose it is. Reads served from the cache never reach a disk and are not listed |
 
 A full sample costs the watched machine about 2 ms, so even 20 Hz is a few
 percent of one core. Beyond that the GPU driver queries are the limit, not
 anything in this program.
+
+### What the Health view checks
+
+Network rows are refreshed every five seconds, the rest once a minute.
+
+| Check | Source | Flagged when |
+| --- | --- | --- |
+| Network link speed, errors, discards, link drops | `GetIfTable2`, per physical adapter | the link is down, below 1 Gbps on a wired adapter, slower than it was earlier in the session, or slower than the adapter's own name says it can go; errors rose in the last minute; the link dropped while you were watching |
+| TCP retransmits | `GetTcpStatisticsEx`, IPv4 and IPv6, over 30 seconds; the program responsible from the kernel event trace | 2% or more of segments are being resent, on a connection busy enough for that to mean something |
+| PCIe link of GPUs, drive controllers and network adapters | the device's current and maximum link speed and width (`DEVPKEY_PciDevice_*`) | fewer lanes than the device has. A lower speed alone is only noted, and not at all for an idle graphics card, which lowers its own link speed to save power |
+| Resizable BAR | the largest memory window Windows assigned the GPU | the window is under 1 GB on a card with more than 4 GB of VRAM. This is inferred: Windows has no direct "Resizable BAR is on" reading |
+| Drive health | NVMe health log, `IOCTL_STORAGE_PREDICT_FAILURE`, the drive temperature property | SMART predicts failure, the drive reports degraded reliability or read-only mode, spare capacity is low, it logged unrecovered errors, or it has used 90% of its rated life. Needs an administrator token. A drive that is asleep is left asleep |
+| AMD RAID arrays (only on a machine with an AMD RAID device in use; nothing about RAID appears anywhere else) | each NVMe member's PCIe link from Device Manager's database; array and disk state from RAIDXpert2's own `rcadm -M -qa`, if RAIDXpert2 is installed | a member is on fewer lanes than it has; an array is Critical or Offline; a disk is Failed; a rebuild or check is running. The array and disk state need an administrator token |
+| Memory modules | SMBIOS memory device records | the modules run below the speed they report as rated, which usually means the XMP or EXPO profile is off |
+| CPU speed limit | `CallNtPowerInformation` | Windows is holding the processor below its rated frequency (power plan, thermal limit or firmware) |
+| Hardware errors | WHEA records in the System event log since boot | any are logged; red if one could not be corrected |
+| Settings | registry and power API | a restart is pending, or a power-saving plan is active. Memory integrity and GPU scheduling are shown for reference |
 
 ### Rendering
 
@@ -194,7 +279,7 @@ anything in this program.
   above it and are pushed toward Rec.2020 primaries. On SDR the same code stays
   in range.
 - Two layers. Panels, text and the process table are cached and repainted only
-  when data or input changes. Graphs, the heat map and meters are drawn every
+  when data or input changes. Graphs, the processor tiles and meters are drawn every
   vsync from cached GPU geometry that is merely translated, so scrolling is
   smooth for well under a millisecond of CPU per frame.
 - Input is handled on the window thread and rendering on its own thread, so
@@ -205,9 +290,27 @@ anything in this program.
 A tool that copies a program to other computers should be plain about it.
 
 - **On a watched PC:** one file, `%TEMP%\farsight-agent-<hash>.exe`. It runs only
-  during a session, reads performance counters, and can end a process when you
-  ask it to. It opens no ports and survives no reboot. Older copies are removed
-  when a newer build is deployed.
+  during a session, reads performance counters, and does two things only when
+  you ask: end a process, and empty the standby cache. It opens no ports and
+  survives no reboot. Older copies are removed when a newer build is deployed.
+- **For the Health view** the agent also reads, and only reads: device
+  properties from Device Manager's database, each drive's health log and
+  temperature, the firmware's memory module table, and hardware error records
+  in the System event log. It changes no setting and does not wake a sleeping
+  drive.
+- **On a machine with an AMD RAID device in use and RAIDXpert2 installed**,
+  an agent running as an administrator runs RAIDXpert2's command-line tool
+  (`rcadm.exe -M -qa`, a query) from its folder under Program Files every two
+  minutes and reads what it prints. On every other machine it is never run,
+  and nothing else on any machine is ever started.
+- **While it runs as an administrator**, the agent also starts a Windows event
+  trace session named `Farsight-IO-<pid>` (disk transfers, file names, TCP/UDP
+  byte counts, thread start and exit). That is where the Files view and the Net
+  column come from. Nothing is written to disk and no file contents or packet
+  contents are read. The session is stopped when the agent exits. If the agent
+  is killed instead, the session stays until the next Farsight session on that
+  PC (which stops leftovers) or a reboot; `logman stop Farsight-IO-<pid> -ets`
+  ends it by hand.
 - **To get in:** the setup command adds one line (your public key) to that PC's
   `administrators_authorized_keys`, or turns on PowerShell remoting. Both are
   reversible; `setup/Enable-FarsightTarget.ps1 -Undo` does it.
@@ -229,9 +332,35 @@ Farsight is young. What has been exercised on real hardware:
 - Automatic fallback from SSH to WinRM, and WinRM error reporting.
 - Adding and removing machines in the app, both copy-setup buttons, the GPU
   work breakdown.
+- The Files view, per-process network traffic and the memory breakdown over
+  SSH, on Windows 11 and Windows Server 2025.
+- The Health view's readings on three machines, two of them over SSH: NVIDIA
+  and AMD graphics, NVMe drives, sixteen drives behind storage controllers,
+  2.5 and 10 GbE adapters. On one of them, resent packets were attributed to
+  the right process.
+- Moving, resizing, tabbing and hiding panes, the heat map and the settings
+  panel, against invented machines and with three real ones connected.
+- The PCIe link of each member of an AMD NVMe RAID array, on one machine.
 
 What has not, yet:
 
+- **Most of the Health view's warnings.** Those three machines are healthy. A
+  2.5 GbE adapter linked at 1 Gbps and an idle card at reduced link speed were
+  seen for real; a failing drive, a device on too few lanes, hardware error
+  records, a dropping link and a pending restart have only been drawn from
+  invented data. The thresholds are first guesses.
+
+- **AMD RAID array and disk state.** Reading RAIDXpert2's report was written
+  from AMD's description of it (RAID User Guide 53987) and tried on made-up
+  reports, not yet on a real one. `farsight-agent.exe --raidparse <file>` shows
+  what Farsight makes of a saved `rcadm -M -qa` report; if it gets yours wrong,
+  that file is what a bug report needs (it contains drive serial numbers).
+- **Clear standby on a real machine.** The button, the dialog and the readout
+  are tested against invented machines, and real ones report that they allow
+  it; the call itself has not been made on one.
+- **Restart as administrator**, and the Files view for the PC Farsight itself
+  runs on. The same code runs on remote machines; the elevated local path has
+  not been exercised.
 - **A complete WinRM session against a real machine.** The viewer side of that
   path is tested against a local stand-in; the remoting script, the TrustedHosts
   prompt, the sign-in dialog and `Enable-FarsightTarget.ps1` are syntax-checked
@@ -239,8 +368,16 @@ What has not, yet:
   goes.
 - Non-NVIDIA discrete GPUs, more than two GPUs, ARM64 targets.
 
-Known gaps: totals only for disk and network (the busiest disk is named), and
-the machine list does not scroll if it outgrows the window.
+Known gaps: the disk and network graphs are totals (the busiest disk is named),
+and disk work Windows does later on a program's behalf is listed under System.
+
+Not in the Health view: the adapter error counts are what the driver reports
+to Windows, not the physical-layer counters (CRC and symbol errors, cable
+diagnostics) that only vendor tools expose; Wi-Fi signal strength and duplex
+are not shown; CPU temperature needs a kernel driver and is not read; SATA
+drives report pass or fail, not individual SMART attributes; and drives behind
+some RAID and USB bridges report nothing (AMD RAID arrays are the exception,
+where RAIDXpert2 is installed).
 
 ## Building and layout
 
@@ -251,6 +388,8 @@ instead, so a copy of Farsight that is already running does not block the build.
 | --- | --- |
 | `src/proto.h` | wire format shared by agent and viewer |
 | `src/collector.cpp` | all sampling code (used in-process for this PC, and by the agent) |
+| `src/iotrace.cpp` | the kernel event trace behind the Files view and per-process network traffic |
+| `src/health.cpp` | the hardware checks behind the Health view |
 | `src/agent.cpp` | the remote agent: sample, write frames to stdout |
 | `src/model.h` | per-machine history and the SSH and WinRM connection threads |
 | `src/app.cpp` | window, HDR renderer, UI |
@@ -260,6 +399,12 @@ instead, so a copy of Farsight that is already running does not block the build.
 Handy when something misbehaves:
 
 - `farsight-agent.exe --dump` prints one machine's readings as text.
+- `farsight-agent.exe --iodump` (as administrator) prints ten seconds of the
+  disk and network trace.
+- `farsight-agent.exe --healthdump` prints the Health view's checks as text
+  (as administrator for drive health and RAID state).
+- `farsight-agent.exe --raidparse <file>` prints what the Health view makes of
+  a saved RAIDXpert2 report.
 - `FARSIGHT_LOG=<file>` records every ssh, scp and WinRM attempt and how it ended.
 - `FARSIGHT_DATA=<folder>` keeps the machine list, settings and sign-ins
   somewhere else, for portable use or for running a test build beside a live one.

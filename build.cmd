@@ -4,6 +4,7 @@ rem Needs the MSVC C++ build tools (VS 2022 or Build Tools) and a Windows SDK.
 rem   build.cmd          build everything
 rem   build.cmd agent    build only the agent
 rem   build.cmd dev      build the viewer as farsight-dev.exe (leaves a running farsight.exe alone)
+rem   build.cmd dev x.exe   the same, as build\x.exe
 setlocal
 cd /d "%~dp0"
 
@@ -29,8 +30,9 @@ if not exist build mkdir build
 set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W3 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /Fobuild\ /Fdbuild\
 
 echo == agent
-cl %CFLAGS% src\agent.cpp src\collector.cpp /Fe:build\farsight-agent.exe ^
-  /link /SUBSYSTEM:CONSOLE ntdll.lib dxgi.lib gdi32.lib advapi32.lib iphlpapi.lib psapi.lib || exit /b 1
+cl %CFLAGS% src\agent.cpp src\collector.cpp src\iotrace.cpp src\health.cpp /Fe:build\farsight-agent.exe ^
+  /link /SUBSYSTEM:CONSOLE ntdll.lib dxgi.lib gdi32.lib advapi32.lib iphlpapi.lib psapi.lib tdh.lib user32.lib ^
+  cfgmgr32.lib wevtapi.lib powrprof.lib || exit /b 1
 
 if "%1"=="agent" exit /b 0
 if not exist src\app.cpp exit /b 0
@@ -38,10 +40,11 @@ if not exist src\app.cpp exit /b 0
 rem "build.cmd dev" writes build\farsight-dev.exe, so a running farsight.exe is left alone.
 set OUT=build\farsight.exe
 if "%1"=="dev" set OUT=build\farsight-dev.exe
+if "%1"=="dev" if not "%2"=="" set OUT=build\%2
 
 echo == viewer
 rc /nologo /fo build\farsight.res src\farsight.rc || exit /b 1
-cl %CFLAGS% src\app.cpp src\collector.cpp build\farsight.res /Fe:%OUT% ^
+cl %CFLAGS% src\app.cpp src\collector.cpp src\iotrace.cpp src\health.cpp build\farsight.res /Fe:%OUT% ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO ntdll.lib dxgi.lib d3d11.lib d2d1.lib dwrite.lib dwmapi.lib dxguid.lib gdi32.lib user32.lib ^
-  advapi32.lib iphlpapi.lib psapi.lib shell32.lib ole32.lib credui.lib crypt32.lib || exit /b 1
+  advapi32.lib iphlpapi.lib psapi.lib shell32.lib ole32.lib credui.lib crypt32.lib tdh.lib cfgmgr32.lib wevtapi.lib powrprof.lib || exit /b 1
 echo == done: %OUT%

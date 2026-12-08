@@ -15,7 +15,11 @@
 #include <cmath>
 #include <unordered_map>
 
+#include <mutex>
+
 #include "collector.h"
+#include "health.h"
+#include "iotrace.h"
 
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(s) (((NTSTATUS)(s)) >= 0)
@@ -90,8 +94,31 @@ struct SysProcInfo {   // SYSTEM_PROCESS_INFORMATION
     LARGE_INTEGER OtherTransferCount;
 };
 
+struct SysMemLists {   // SYSTEM_MEMORY_LIST_INFORMATION, in pages
+    ULONG_PTR ZeroPageCount, FreePageCount, ModifiedPageCount, ModifiedNoWritePageCount, BadPageCount;
+    ULONG_PTR PageCountByPriority[8];   // the standby list, one count per priority
+    ULONG_PTR RepurposedPagesByPriority[8];
+    ULONG_PTR ModifiedPageCountPageFile;
+};
+
 constexpr ULONG kSystemProcessorPerformanceInformation = 8;
 constexpr ULONG kSystemProcessInformation = 5;
+constexpr ULONG kSystemMemoryListInformation = 80;
+constexpr ULONG kMemoryPurgeStandbyList = 4;   // SYSTEM_MEMORY_LIST_COMMAND
+
+bool enablePrivilege(const wchar_t* name) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    TOKEN_PRIVILEGES tp{};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    // AdjustTokenPrivileges succeeds even when the token does not hold the
+    // privilege; the last error tells the two apart.
+    bool ok = LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid) &&
+              AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS;
+    CloseHandle(tok);
+    return ok;
+}
 
 using NtQsiEx = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PVOID, ULONG, PULONG);
 
@@ -116,6 +143,8 @@ struct Adapter {
     LUID luid{};
     std::string name;
     uint64_t dedicatedTotal = 0, sharedTotal = 0;
+    health::GpuRef pci;   // how to find the same card on the PCI bus
+    float load = 0;       // recent peak utilisation; written by the fast thread, glanced at by the health thread
     D3DKMT_HANDLE handle = 0;
     uint32_t nodes = 0, segments = 0;
     std::vector<std::string> engines;
@@ -131,6 +160,7 @@ struct Adapter {
 
 struct Disk {
     HANDLE h = INVALID_HANDLE_VALUE;
+    int number = 0;   // as in \\.\PhysicalDriveN
     std::string name;
     int64_t prevRead = 0, prevWrite = 0, prevIdle = 0, prevQuery = 0;
     bool primed = false;
@@ -175,7 +205,14 @@ struct Collector::Impl {
     uint64_t prevRx = 0, prevTx = 0;
     bool netPrimed = false;
 
+    // health state (its own thread); the slow thread leaves it a note of who is retransmitting
+    health::Probe health;
+    std::mutex retransMu;
+    std::unordered_map<std::string, uint64_t> retrans;
+    uint64_t retransSeq = 0;
+
     // slow state
+    IoTrace io;
     std::vector<uint8_t> procBuf;
     std::unordered_map<uint32_t, ProcPrev> procs;
     int64_t slowPrevQpc = 0;
@@ -249,6 +286,7 @@ struct Collector::Impl {
             ad.name = utf8(desc.Description);
             ad.dedicatedTotal = desc.DedicatedVideoMemory;
             ad.sharedTotal = desc.SharedSystemMemory;
+            ad.pci = {desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision, desc.DedicatedVideoMemory};
 
             D3DKMT_QUERYSTATISTICS qs{};
             qs.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
@@ -356,6 +394,7 @@ struct Collector::Impl {
             }
             Disk d;
             d.h = h;
+            d.number = n;
             std::string model;
             STORAGE_PROPERTY_QUERY q{};
             q.PropertyId = StorageDeviceProperty;
@@ -549,6 +588,7 @@ void Collector::sampleFast(proto::Fast& out) {
             g.util = std::max(g.util, a.util[n]);
         }
         a.primed = true;
+        a.load = std::max(g.util, a.load * 0.98f);
         for (uint32_t sgi = 0; sgi < a.segments; sgi++) {
             D3DKMT_QUERYSTATISTICS qs{};
             qs.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
@@ -652,6 +692,19 @@ void Collector::sampleSlow(proto::Slow& out) {
         out.nhandles = pi.HandleCount;
     }
 
+    // ---- what physical memory is doing ----
+    out.canPurge = canPurgeStandby() ? 1 : 0;   // also turns on the privilege the query below is checked against
+    SysMemLists ml{};
+    if (NtQuerySystemInformation(static_cast<SYSTEM_INFORMATION_CLASS>(kSystemMemoryListInformation), &ml, sizeof(ml),
+                                 nullptr) >= 0) {
+        uint64_t page = pi.PageSize ? pi.PageSize : 4096, standby = 0;
+        for (ULONG_PTR n : ml.PageCountByPriority) standby += n;
+        out.memLists = 1;
+        out.memStandby = standby * page;
+        out.memModified = (uint64_t(ml.ModifiedPageCount) + ml.ModifiedNoWritePageCount) * page;
+        out.memFree = (uint64_t(ml.ZeroPageCount) + ml.FreePageCount) * page;
+    }
+
     DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26; i++) {
         if (!(mask & (1u << i))) continue;
@@ -684,6 +737,18 @@ void Collector::sampleSlow(proto::Slow& out) {
     double dt = s.slowPrevQpc ? (now - s.slowPrevQpc) / s.qpcFreq : 0.0;
     s.slowPrevQpc = now;
 
+    IoWindow io;
+    bool haveIo = s.io.latest(io);
+    out.ioTrace = s.io.status();
+    for (auto& f : io.files) {
+        proto::FileIo o;
+        o.pid = f.pid;
+        o.readBps = static_cast<float>(f.read / io.seconds);
+        o.writeBps = static_cast<float>(f.written / io.seconds);
+        o.path = f.path;
+        out.files.push_back(std::move(o));
+    }
+
     for (auto& kv : s.procs) kv.second.seen = false;
 
     const uint8_t* p = s.procBuf.data();
@@ -701,7 +766,7 @@ void Collector::sampleSlow(proto::Slow& out) {
                 pr.name = pid == 4 ? "System" : "?";
 
             int64_t cpuTime = pi2->UserTime.QuadPart + pi2->KernelTime.QuadPart;
-            int64_t io = pi2->ReadTransferCount.QuadPart + pi2->WriteTransferCount.QuadPart;
+            int64_t ioBytes = pi2->ReadTransferCount.QuadPart + pi2->WriteTransferCount.QuadPart;
 
             ProcPrev& prev = s.procs[pid];
             bool same = prev.createTime == pi2->CreateTime.QuadPart && prev.createTime != 0;
@@ -711,10 +776,20 @@ void Collector::sampleSlow(proto::Slow& out) {
             } else if (dt > 0) {
                 pr.cpu = static_cast<float>(
                     std::clamp((cpuTime - prev.cpuTime) / (dt * 1e7 * s.ncpu) * 100.0, 0.0, 100.0));
-                pr.ioBps = static_cast<float>(std::max<int64_t>(0, io - prev.ioBytes) / dt);
+                pr.ioBps = static_cast<float>(std::max<int64_t>(0, ioBytes - prev.ioBytes) / dt);
+            }
+            if (haveIo) {
+                auto it = io.procs.find(pid);
+                if (it != io.procs.end()) {
+                    pr.netBps = static_cast<float>((it->second.netSent + it->second.netReceived) / io.seconds);
+                    if (it->second.retransmits && io.seq != s.retransSeq) {
+                        std::lock_guard<std::mutex> lk(s.retransMu);
+                        s.retrans[pr.name] += it->second.retransmits;
+                    }
+                }
             }
             prev.cpuTime = cpuTime;
-            prev.ioBytes = io;
+            prev.ioBytes = ioBytes;
             prev.seen = true;
 
             // ---- per-process GPU: running time on each engine it has a context on ----
@@ -766,6 +841,25 @@ void Collector::sampleSlow(proto::Slow& out) {
     for (auto it = s.procs.begin(); it != s.procs.end();) {
         if (!it->second.seen) it = s.procs.erase(it); else ++it;
     }
+    if (haveIo) s.retransSeq = io.seq;   // each window's retransmits are counted once
+}
+
+void Collector::sampleHealth(proto::Health& out) {
+    Impl& s = *d;
+    health::Context ctx;
+    for (auto& a : s.adapters) {
+        ctx.gpus.push_back(a.pci);
+        ctx.gpus.back().busy = a.load >= 30.f;
+    }
+    for (auto& k : s.disks) ctx.disks.push_back(k.number);
+    {
+        std::lock_guard<std::mutex> lk(s.retransMu);
+        for (auto& kv : s.retrans)
+            if (kv.second > ctx.topRetransmits) { ctx.topRetransmits = kv.second; ctx.topRetransmitter = kv.first; }
+        s.retrans.clear();
+    }
+    out = proto::Health{};
+    s.health.sample(ctx, out);
 }
 
 bool Collector::killProcess(uint32_t pid) {
@@ -775,4 +869,17 @@ bool Collector::killProcess(uint32_t pid) {
     BOOL ok = TerminateProcess(h, 1);
     CloseHandle(h);
     return ok != FALSE;
+}
+
+bool Collector::canPurgeStandby() {
+    static const bool ok = enablePrivilege(L"SeProfileSingleProcessPrivilege");   // administrators hold it
+    return ok;
+}
+
+bool Collector::purgeStandby() {
+    if (!canPurgeStandby()) return false;
+    using NtSsi = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG);
+    auto set = reinterpret_cast<NtSsi>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetSystemInformation"));
+    ULONG command = kMemoryPurgeStandbyList;
+    return set && set(kSystemMemoryListInformation, &command, sizeof(command)) >= 0;
 }

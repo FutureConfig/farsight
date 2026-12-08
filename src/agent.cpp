@@ -7,8 +7,14 @@
 //   farsight-agent --agent-text [intervalMs]  one base64 line per frame (WinRM,
 //                                             whose pipeline carries text only)
 //   farsight-agent --dump  [intervalMs]       human-readable, for diagnostics
+//   farsight-agent --iodump                   ten seconds of the disk/network trace
+//   farsight-agent --healthdump               the hardware health checks, as text
+//   farsight-agent --raidparse <file>         what the health view makes of a saved `rcadm -M -qa` report
 //
-// Commands on stdin in binary mode, one per line:  "rate <ms>"   "kill <pid>"
+//   farsight-agent --purge-standby            empty the standby list and exit (WinRM,
+//                                             which cannot send the running agent a command)
+//
+// Commands on stdin in binary mode, one per line:  "rate <ms>"   "kill <pid>"   "purge standby"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -25,6 +31,46 @@
 #include <thread>
 
 #include "collector.h"
+#include "health.h"
+#include "iotrace.h"
+
+// The trace session belongs to the system, not to this process, so it has to
+// be stopped by hand on the way out.
+[[noreturn]] static void quit() {
+    IoTrace::shutdown();
+    ExitProcess(0);
+}
+
+static BOOL WINAPI onConsoleClose(DWORD) {
+    IoTrace::shutdown();
+    return FALSE;
+}
+
+static int ioDump() {
+    IoTrace t;
+    printf("status=%d (0 running, 1 needs administrator, 2 unavailable)\n", t.status());
+    if (t.status() != IoTrace::Running) return 1;
+    uint64_t seen = 0;
+    for (int i = 0; i < 100; i++) {
+        Sleep(100);
+        IoWindow w;
+        if (!t.latest(w) || w.seq == seen) continue;
+        seen = w.seq;
+        IoTrace::Counters c = t.counters();
+        printf("\n[%llu] events=%llu disk=%llu names=%llu net=%llu thread=%llu unnamedDisk=%llu unknownThread=%llu lost=%llu "
+               "nameMap=%zu threadMap=%zu tdh=%d\n",
+               w.seq, c.events, c.disk, c.names, c.net, c.threads, c.unnamedDisk, c.unknownThread, c.lost, c.nameMap,
+               c.threadMap, c.tdh ? 1 : 0);
+        for (auto& p : w.procs)
+            if (p.second.netSent + p.second.netReceived >= 4096 || p.second.retransmits)
+                printf("  pid %6u sent=%8llu received=%8llu retransmits=%u\n", p.first, p.second.netSent, p.second.netReceived,
+                       p.second.retransmits);
+        for (size_t k = 0; k < w.files.size() && k < 12; k++)
+            printf("  file pid %6u r=%8llu w=%8llu %s\n", w.files[k].pid, w.files[k].read, w.files[k].written,
+                   w.files[k].path.c_str());
+    }
+    return 0;
+}
 
 static std::mutex g_writeMu;
 static HANDLE g_out = INVALID_HANDLE_VALUE;
@@ -70,7 +116,7 @@ static void writeAll(const std::vector<uint8_t>& frame) {
     while (off < b.size()) {
         DWORD n = 0;
         if (!WriteFile(g_out, b.data() + off, static_cast<DWORD>(b.size() - off), &n, nullptr) || n == 0)
-            ExitProcess(0);   // viewer went away
+            quit();   // viewer went away
         off += n;
     }
 }
@@ -81,7 +127,7 @@ static void stdinThread() {
     char buf[256];
     for (;;) {
         DWORD n = 0;
-        if (!ReadFile(in, buf, sizeof(buf), &n, nullptr) || n == 0) ExitProcess(0);
+        if (!ReadFile(in, buf, sizeof(buf), &n, nullptr) || n == 0) quit();
         for (DWORD i = 0; i < n; i++) {
             char c = buf[i];
             if (c == '\r') continue;
@@ -98,8 +144,10 @@ static void stdinThread() {
                 if (ms >= 20 && ms <= 5000) g_intervalMs = ms;
             } else if (line.rfind("kill ", 0) == 0) {
                 Collector::killProcess(static_cast<uint32_t>(strtoul(line.c_str() + 5, nullptr, 10)));
+            } else if (line == "purge standby") {
+                std::thread([] { Collector::purgeStandby(); }).detach();   // can take seconds on a large machine
             } else if (line == "quit") {
-                ExitProcess(0);
+                quit();
             }
             line.clear();
         }
@@ -124,7 +172,7 @@ static void parentWatchThread() {
     HANDLE h = parent ? OpenProcess(SYNCHRONIZE, FALSE, parent) : nullptr;
     if (!h) return;   // cannot watch it; the stdout write failing is the other way out
     WaitForSingleObject(h, INFINITE);
-    ExitProcess(0);
+    quit();
 }
 
 static void slowThread(Collector* c) {
@@ -134,6 +182,65 @@ static void slowThread(Collector* c) {
         writeAll(proto::frame(proto::F_SLOW, s));
         Sleep(1000);
     }
+}
+
+static void healthThread(Collector* c) {
+    proto::Health h;
+    for (;;) {
+        c->sampleHealth(h);
+        writeAll(proto::frame(proto::F_HEALTH, h));
+        Sleep(5000);
+    }
+}
+
+static int healthDump() {
+    static const char* groups[proto::HG_COUNT] = {"system", "cpu", "memory", "gpu", "storage", "network"};
+    static const char* levels[4] = {"fine", "NOTE", "WARN", "BAD "};
+    Collector c;
+    proto::Health h;
+    proto::Slow sl;
+    c.sampleHealth(h);
+    for (int i = 0; i < 6; i++) {   // rates need two looks a few seconds apart
+        Sleep(1000);
+        c.sampleSlow(sl);
+    }
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    c.sampleHealth(h);
+    QueryPerformanceCounter(&b);
+    printf("health sample (network only) %.1f ms, %zu items\n", (b.QuadPart - a.QuadPart) * 1e3 / f.QuadPart, h.items.size());
+    for (auto& i : h.items) {
+        printf("  %-7s %-4s %s %-18s %s%s\n", i.group < proto::HG_COUNT ? groups[i.group] : "?",
+               i.index == proto::HEALTH_ALL ? "" : std::to_string(i.index).c_str(), levels[i.level & 3], i.label.c_str(),
+               i.value.c_str(), i.headline ? "   [headline]" : "");
+        if (!i.note.empty()) printf("                 > %s\n", i.note.c_str());
+    }
+    return 0;
+}
+
+// What the health view would make of a saved `rcadm -M -qa` report.
+static int raidParse(const char* path) {
+    static const char* levels[4] = {"fine", "NOTE", "WARN", "BAD "};
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "rb") || !f) { fprintf(stderr, "cannot open %s\n", path); return 1; }
+    std::string text;
+    char buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) text.append(buf, n);
+    fclose(f);
+    // PowerShell's > writes UTF-16: fold it down to plain bytes.
+    if (text.size() >= 2 && static_cast<unsigned char>(text[0]) == 0xFF && static_cast<unsigned char>(text[1]) == 0xFE) {
+        std::string narrow;
+        for (size_t i = 2; i + 1 < text.size(); i += 2) narrow += text[i + 1] ? '?' : text[i];
+        text = narrow;
+    }
+    const auto rows = health::raidReport(text);
+    printf("%zu rows from %zu bytes\n", rows.size(), text.size());
+    for (auto& i : rows) {
+        printf("  %s %-18s %s\n", levels[i.level & 3], i.label.c_str(), i.value.c_str());
+        if (!i.note.empty()) printf("       > %s\n", i.note.c_str());
+    }
+    return 0;
 }
 
 static int dump(int intervalMs) {
@@ -193,6 +300,12 @@ static int dump(int intervalMs) {
     printf("\nslow %.1f ms  procs=%zu threads=%u handles=%u uptime=%.1f h\n",
            (b.QuadPart - a.QuadPart) * 1e3 / f.QuadPart, sl.procs.size(), sl.nthreads, sl.nhandles,
            sl.uptimeMs / 3600000.0);
+    if (sl.memLists)
+        printf("  memory: standby=%.2f GB modified=%.2f GB free=%.2f GB  (available=%.2f GB)  can clear standby=%d\n",
+               sl.memStandby / 1073741824.0, sl.memModified / 1073741824.0, sl.memFree / 1073741824.0,
+               fs.memAvail / 1073741824.0, sl.canPurge);
+    else
+        printf("  memory: no breakdown available  can clear standby=%d\n", sl.canPurge);
     for (auto& v : sl.vols) printf("  vol %s %.0f/%.0f GB free\n", v.name.c_str(), v.free / 1073741824.0, v.total / 1073741824.0);
     for (auto& p : sl.procs)
         if (p.cpu >= 0.5f || p.gpu >= 0.5f)
@@ -202,14 +315,20 @@ static int dump(int intervalMs) {
 }
 
 int main(int argc, char** argv) {
-    bool agent = false, dumpMode = false;
+    bool agent = false, dumpMode = false, ioDumpMode = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--agent") agent = true;
         else if (a == "--agent-text") agent = g_textMode = true;
         else if (a == "--dump") dumpMode = true;
+        else if (a == "--iodump") ioDumpMode = true;
+        else if (a == "--purge-standby") return Collector::purgeStandby() ? 0 : 1;
+        else if (a == "--healthdump") { SetConsoleOutputCP(CP_UTF8); return healthDump(); }
+        else if (a == "--raidparse" && i + 1 < argc) { SetConsoleOutputCP(CP_UTF8); return raidParse(argv[i + 1]); }
         else if (atoi(a.c_str()) >= 20) g_intervalMs = atoi(a.c_str());
     }
+    SetConsoleCtrlHandler(onConsoleClose, TRUE);
+    if (ioDumpMode) return ioDump();
     if (dumpMode) return dump(g_intervalMs);
     if (!agent) {
         fprintf(stderr, "farsight-agent: started by the Farsight viewer over SSH. Use --dump to inspect locally.\n");
@@ -229,6 +348,7 @@ int main(int argc, char** argv) {
     if (g_textMode) std::thread(parentWatchThread).detach();
     else std::thread(stdinThread).detach();
     std::thread(slowThread, &c).detach();
+    std::thread(healthThread, &c).detach();
 
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
     if (!timer) timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);

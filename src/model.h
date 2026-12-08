@@ -107,9 +107,19 @@ struct GpuDesc {
 
 struct ProcRow {
     uint32_t pid = 0, threads = 0;
-    float cpu = 0, gpu = 0, io = 0;
+    float cpu = 0, gpu = 0, io = 0, net = 0;
     uint64_t mem = 0;
     std::wstring name, lower;
+};
+
+// A file a disk is working on. Rows linger for a few seconds after the last
+// transfer so the list can be read instead of flickering.
+struct FileRow {
+    uint32_t pid = 0;
+    std::wstring path, file, dir, proc;   // the path, its last part, the rest, and the process name
+    float read = 0, write = 0;            // bytes/sec in the latest second
+    float score = 0;                      // recent activity, for ordering
+    double seen = 0;
 };
 
 struct VolRow {
@@ -151,6 +161,7 @@ struct Host {
     uint64_t n = 0;       // samples appended so far
     std::vector<double> t = std::vector<double>(CAP, 0.0);   // viewer-clock seconds
     Series cpu, cpuKernel, mem, netRx, netTx, diskR, diskW;
+    Series memWithStandby;   // in use plus the standby cache, so the cache can be drawn as a band above "in use"
     std::vector<Series> gpuUtil, gpuMem, gpuTemp;
     std::vector<Series> gpuWork;     // [gpu * GW_COUNT + kind], percent
     std::vector<uint8_t> coreHist;   // CAP columns x logical rows, 0..255
@@ -158,6 +169,24 @@ struct Host {
 
     std::vector<ProcRow> procs;
     std::vector<VolRow> vols;
+    std::vector<FileRow> files;   // busiest first
+    uint8_t ioTrace = 2;          // proto::Slow::ioTrace
+    // What physical memory is doing (proto::Slow), and the last request to empty the standby list.
+    bool memLists = false, canPurge = false;
+    uint64_t memStandby = 0, memModified = 0, memFree = 0;
+    std::atomic<double> purgeAt{-1e9};   // when it was asked for
+    uint64_t purgeFrom = 0;              // standby size at that moment
+    uint64_t purgeFreed = 0;             // the most it has been seen to shrink by since
+    // Hardware health (proto::Health): worded by the machine itself, grouped here for display.
+    struct HealthRow {
+        uint8_t group = 0, index = proto::HEALTH_ALL, level = 0;
+        std::wstring label, value, note;
+    };
+    std::vector<HealthRow> health;       // in group order
+    int healthFlags = 0;                 // how many are not fine
+    int healthWorst = 0;                 // the highest level among them
+    std::wstring netLink;                // the busiest adapter's link, for the network panel's header
+    uint64_t healthSeq = 0;
     uint64_t procSeq = 0;
     uint64_t uptimeMs = 0;
     uint32_t nproc = 0, nthreads = 0, nhandles = 0;
@@ -249,6 +278,10 @@ struct Host {
         cpu.at(i) = f.cpu;
         cpuKernel.at(i) = f.cpuKernel;
         mem.at(i) = f.memTotal ? float(double(f.memTotal - f.memAvail) / double(f.memTotal) * 100.0) : 0.f;
+        // The standby figure comes with the slower readings, so it steps about once a second.
+        memWithStandby.at(i) = memLists && f.memTotal
+                                   ? std::min(100.f, mem.at(i) + float(double(memStandby) / double(f.memTotal) * 100.0))
+                                   : mem.at(i);
         netRx.at(i) = f.netRx;
         netTx.at(i) = f.netTx;
         float r = 0, w = 0;
@@ -285,7 +318,7 @@ struct Host {
         rows.reserve(s.procs.size());
         for (auto& p : s.procs) {
             ProcRow r;
-            r.pid = p.pid; r.threads = p.threads; r.cpu = p.cpu; r.gpu = p.gpu; r.io = p.ioBps; r.mem = p.mem;
+            r.pid = p.pid; r.threads = p.threads; r.cpu = p.cpu; r.gpu = p.gpu; r.io = p.ioBps; r.net = p.netBps; r.mem = p.mem;
             r.name = widen(p.name);
             r.lower = r.name;
             CharLowerBuffW(r.lower.data(), static_cast<DWORD>(r.lower.size()));
@@ -293,7 +326,48 @@ struct Host {
         }
         std::vector<VolRow> vr;
         for (auto& v : s.vols) vr.push_back(VolRow{widen(v.name), v.total, v.free});
+        const double now = nowSec();
         std::lock_guard<std::mutex> lk(g_mu);
+        for (FileRow& f : files) f.read = f.write = 0;
+        for (auto& f : s.files) {
+            std::wstring path = widen(f.path);
+            FileRow* row = nullptr;
+            for (FileRow& k : files)
+                if (k.pid == f.pid && k.path == path) { row = &k; break; }
+            if (!row) {
+                files.emplace_back();
+                row = &files.back();
+                row->pid = f.pid;
+                size_t cut = path.find_last_of(L'\\');
+                row->file = cut == std::wstring::npos ? path : path.substr(cut + 1);
+                row->dir = cut == std::wstring::npos ? L"" : path.substr(0, cut);
+                if (row->file.empty()) { row->file = path; row->dir.clear(); }   // a volume root
+                row->path = std::move(path);
+            }
+            // The same file can be reported through more than one handle.
+            row->read += f.readBps;
+            row->write += f.writeBps;
+            row->seen = now;
+            if (row->proc.empty())
+                for (auto& p : rows)
+                    if (p.pid == f.pid) { row->proc = p.name; break; }
+        }
+        for (FileRow& f : files) f.score = std::max(f.score * 0.75f, f.read + f.write);
+        std::erase_if(files, [&](const FileRow& f) { return now - f.seen > 5.0; });
+        std::stable_sort(files.begin(), files.end(), [](const FileRow& a, const FileRow& b) { return a.score > b.score; });
+        ioTrace = s.ioTrace;
+        if (s.memLists && !memLists && last.memTotal) {
+            // The first breakdown of this session: the samples drawn before it arrived get its standby figure too.
+            const float pct = float(double(s.memStandby) / double(last.memTotal) * 100.0);
+            for (uint64_t i = first(); i < n; i++) memWithStandby.at(i) = std::min(100.f, mem.at(i) + pct);
+        }
+        memLists = s.memLists != 0;
+        canPurge = s.canPurge != 0;
+        memStandby = s.memStandby;
+        memModified = s.memModified;
+        memFree = s.memFree;
+        if (memLists && now - purgeAt.load() < 20.0 && purgeFrom > memStandby)
+            purgeFreed = std::max(purgeFreed, purgeFrom - memStandby);
         procs = std::move(rows);
         vols = std::move(vr);
         procSeq++;
@@ -301,6 +375,34 @@ struct Host {
         nproc = s.nproc;
         nthreads = s.nthreads;
         nhandles = s.nhandles;
+    }
+
+    void onHealth(const proto::Health& s) {
+        std::vector<HealthRow> rows;
+        std::wstring link;
+        int flags = 0, worst = 0;
+        for (auto& i : s.items) {
+            HealthRow r;
+            r.group = i.group < proto::HG_COUNT ? i.group : static_cast<uint8_t>(proto::HG_SYSTEM);
+            r.index = i.index;
+            r.level = std::min<uint8_t>(i.level, proto::HL_BAD);
+            r.label = widen(i.label); r.value = widen(i.value); r.note = widen(i.note);
+            if (i.headline && link.empty()) link = r.value;
+            if (r.level) { flags++; worst = std::max<int>(worst, r.level); }
+            rows.push_back(std::move(r));
+        }
+        // The order they are read in: what you would check first comes first.
+        static const int order[proto::HG_COUNT] = {5, 0, 1, 2, 3, 4};   // by HealthGroup: system last
+        std::stable_sort(rows.begin(), rows.end(), [](const HealthRow& a, const HealthRow& b) {
+            return order[a.group] != order[b.group] ? order[a.group] < order[b.group]
+                   : (a.group == proto::HG_GPU && a.index != b.index) ? a.index < b.index : false;
+        });
+        std::lock_guard<std::mutex> lk(g_mu);
+        health = std::move(rows);
+        healthFlags = flags;
+        healthWorst = worst;
+        netLink = std::move(link);
+        healthSeq++;
     }
 
     // Send a command line to the remote agent ("kill 123", "rate 50").
@@ -325,6 +427,7 @@ struct Host {
     int winrmPort() const { return pref.load() == Transport::WinRm ? port : 0; }
 
     void kill(uint32_t pid);   // defined after the transports
+    void purgeStandby();
 
     void reconnect() {
         {
@@ -494,6 +597,10 @@ inline SessionEnd runSession(Host* h, std::wstring& err) {
             proto::Slow s;
             if (!proto::decode(r, s)) break;
             h->onSlow(s);
+        } else if (hdr.type == proto::F_HEALTH) {
+            proto::Health s;
+            if (!proto::decode(r, s)) break;
+            h->onHealth(s);
         }
     }
 
@@ -787,6 +894,9 @@ inline SessionEnd runSessionWinRm(Host* h, std::wstring& err) {
             } else if (hdr.type == proto::F_SLOW) {
                 proto::Slow s;
                 if (proto::decode(r, s)) h->onSlow(s);
+            } else if (hdr.type == proto::F_HEALTH) {
+                proto::Health s;
+                if (proto::decode(r, s)) h->onHealth(s);
             }
         }
         pending.erase(0, start);
@@ -839,6 +949,25 @@ inline void Host::kill(uint32_t pid) {
                                   L"-ArgumentList " + std::to_wstring(pid));
     } else {
         send("kill " + std::to_string(pid));
+    }
+}
+
+// Ask the machine to drop its standby list (cached file data). The effect is
+// read back from the next samples rather than reported by the command.
+inline void Host::purgeStandby() {
+    purgeFrom = memStandby;
+    purgeFreed = 0;
+    purgeAt = nowSec();
+    if (g_demo) return;   // the invented machines act it out (demo.h)
+    if (local) {
+        std::thread([] { Collector::purgeStandby(); }).detach();   // can take seconds on a large machine
+    } else if (active.load() == Transport::WinRm) {
+        // No way to reach the running agent over WinRM, so a second copy does it and exits.
+        winrmDetached(computer(), winrmPort(),
+                      L"Invoke-Command -Session $s -ScriptBlock{param($n)& (Join-Path $env:TEMP $n) --purge-standby} "
+                      L"-ArgumentList " + psQuote(g_agentName));
+    } else {
+        send("purge standby");
     }
 }
 
@@ -924,9 +1053,14 @@ inline void localLoop(Host* h) {
 
     h->slowTh = std::thread([h, &c] {
         proto::Slow s;
-        while (!h->quit) {
+        proto::Health hl;
+        for (unsigned tick = 0; !h->quit; tick++) {
             c.sampleSlow(s);
             h->onSlow(s);
+            if (tick % 5 == 0) {
+                c.sampleHealth(hl);
+                h->onHealth(hl);
+            }
             for (int i = 0; i < 10 && !h->quit; i++) Sleep(100);
         }
     });

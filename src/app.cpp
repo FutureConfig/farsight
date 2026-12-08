@@ -19,12 +19,15 @@
 #include <wrl/client.h>
 
 #include <cstdarg>
+#include <optional>
 #include <unordered_map>
 
 using Microsoft::WRL::ComPtr;
 
 constexpr UINT WM_APP_REQ = WM_APP + 1;
 constexpr UINT WM_APP_SHOT = WM_APP + 2;   // test runs only: save frame number wParam
+constexpr UINT WM_APP_HOVER = WM_APP + 3;  // test runs only: put the pointer at lParam, as a mouse move would
+constexpr UINT WM_APP_CURSOR = WM_APP + 4; // the render thread wants a different pointer shape
 
 // ------------------------------------------------------------- shared ------
 static HWND g_hwnd;
@@ -38,12 +41,15 @@ struct Click { float x, y; int button; };
 static std::mutex g_inMu;
 static struct {
     float mx = -1e5f, my = -1e5f, wheel = 0;
+    bool down = false;    // the left button is held
+    int ups = 0;          // left button releases since the last frame
     std::vector<Click> clicks;
     std::vector<int> keys;
     std::wstring chars;   // typed text (WM_CHAR), plus 0x01 for Ctrl+A
 } g_in;
 
-enum ReqKind { REQ_HOST_MENU = 1, REQ_PROC_MENU, REQ_ADD, REQ_REMOVE, REQ_COPY_SSH, REQ_COPY_WINRM };
+enum ReqKind { REQ_HOST_MENU = 1, REQ_PROC_MENU, REQ_ADD, REQ_REMOVE, REQ_COPY_SSH, REQ_COPY_WINRM, REQ_ELEVATE, REQ_PURGE,
+               REQ_PANE_MENU, REQ_OPEN_FOLDER };
 struct UiReq {
     int kind = 0, hostId = 0;
     uint32_t pid = 0;
@@ -51,7 +57,22 @@ struct UiReq {
     bool local = false;
     Transport pref = Transport::Auto;
     std::wstring computer;
+    int pane = -1;          // pane menu: which pane was right-clicked,
+    uint32_t shown = 0;     // which panes are on show (one bit each),
+    int coresView = 0;      // and how the logical processors are drawn
 };
+
+// Things the window thread (menus) or a click asks the UI to do to itself.
+// They are carried out at the start of the next frame, on the render thread.
+enum UiCmd { C_TOGGLE_PANE = 1, C_RESET_LAYOUT, C_CORES_VIEW, C_SETTINGS, C_SHOW_HEALTH };
+static std::mutex g_cmdMu;
+static std::vector<std::pair<int, int>> g_cmds;
+static void pushCmd(int kind, int arg = 0) {
+    std::lock_guard<std::mutex> lk(g_cmdMu);
+    g_cmds.push_back({kind, arg});
+}
+static std::atomic<int> g_cursor{0};   // what the pointer should look like: 0 arrow, 1 left-right, 2 up-down, 3 move
+static bool g_background = false;      // automated run: the window stays behind everything and never grabs the mouse
 static void post(UiReq* r) {
     if (!PostMessageW(g_hwnd, WM_APP_REQ, 0, reinterpret_cast<LPARAM>(r))) delete r;
 }
@@ -134,7 +155,7 @@ constexpr uint32_t bg = 0x06070A, side = 0x090B0F, panel = 0x0D1016, border = 0x
                    track = 0x1A1F2B;
 constexpr uint32_t cpu = 0x1FD5FF, kernel = 0x2F6BFF, mem = 0xB46CFF, gpu = 0x6DFF45, vram = 0xFFC233,
                    diskR = 0x4DFFB4, diskW = 0xFF7A45, netRx = 0xFF55C8, netTx = 0xFFD45E, ok = 0x4DFF88,
-                   warn = 0xFFB020, bad = 0xFF4D5E;
+                   warn = 0xFFB020, bad = 0xFF4D5E, standby = 0x5B7CFF;
 }
 
 // Colour and label for each kind of GPU work (see GpuWork in model.h).
@@ -195,7 +216,7 @@ static std::wstring shortGpu(std::wstring s) {
 // The UI code runs as plain immediate-mode functions, but it is executed in two
 // passes. Pass 0 paints everything that only changes when data or input changes
 // (panels, text, the process table) into a cached layer. Pass 1 runs every
-// vsync and paints only what moves continuously (graphs, heat map, meters,
+// vsync and paints only what moves continuously (graphs, processor tiles, meters,
 // tooltips) on top of a blit of that layer. A primitive is emitted only in the
 // pass that matches the scope it was issued in, so an idle frame costs a blit
 // plus a few dozen cached-geometry draws.
@@ -293,6 +314,7 @@ static void clipPop() { G.dc->PopAxisAlignedClip(); }
 // ---- per-frame input snapshot ------------------------------------------------
 static struct {
     float mx = -1e5f, my = -1e5f, wheel = 0;
+    bool down = false, released = false;
     std::vector<Click> clicks;
     std::vector<int> keys;
     std::wstring chars;
@@ -380,6 +402,19 @@ static void detectHdr() {
             }
             a.Reset();
         }
+    }
+    // FARSIGHT_HDR=1000,300 pretends the monitor is an HDR one with that peak and SDR
+    // white level, for saving frames while the real one is asleep or in SDR mode.
+    static const std::pair<float, float> forced = [] {
+        wchar_t v[32] = L"";
+        float peak = 0, white = 0;
+        if (GetEnvironmentVariableW(L"FARSIGHT_HDR", v, 32)) swscanf_s(v, L"%f,%f", &peak, &white);
+        return std::pair<float, float>(peak, white);
+    }();
+    if (forced.first >= 80) {
+        hdr = true;
+        maxNits = forced.first;
+        sdr = forced.second >= 80 ? forced.second : 200;
     }
     if (hdr != G.hdr || maxNits != G.maxNits || sdr != G.sdrNits) {
         G.hdr = hdr;
@@ -809,7 +844,255 @@ static void tooltip(const R& bounds, float x, const std::vector<TipLine>& lines)
     }
 }
 
-// ---- per-core heat map: an FP16 bitmap used as a ring buffer of columns ------
+// A tooltip that is drawn after every pane has been, so that no pane paints
+// over another's. Centred on x; its top (or, with above, its bottom) at y.
+struct FloatTip { R box; std::vector<TipLine> lines; };
+static std::vector<FloatTip> g_tips;
+static void floatTip(float x, float y, const std::vector<TipLine>& lines, bool above) {
+    if (g_pass != 1 || lines.empty()) return;
+    float w = 0;
+    for (auto& l : lines) w = std::max(w, textW(F_SMALL, l.s));
+    w += 16;
+    const float h = 8 + 16.f * lines.size();
+    R box{std::clamp(x - w * 0.5f, 8.f, std::max(8.f, G.W - 8 - w)), above ? y - h : y, w, h};
+    g_tips.push_back({box, lines});
+}
+static void drawTips() {
+    if (g_pass != 1) return;
+    Dyn dyn;
+    for (auto& t : g_tips) {
+        rfill(t.box, 6, col(0x05060A, 0.94f));
+        rstroke(t.box, 6, col(pal::border));
+        float y = t.box.y + 4;
+        for (auto& l : t.lines) {
+            text(t.box.x + 8, y, F_SMALL,
+                 l.color == pal::text ? col(pal::text) : (l.color == pal::dim || l.color == pal::faint) ? col(pal::dim) : acc(l.color, 1.f, 0.15f), l.s);
+            y += 16;
+        }
+    }
+    g_tips.clear();
+}
+
+// ---- logical processors: one small history graph per processor ---------------
+// Every tile shares the time axis of the big graphs. All the tiles' curves live
+// in a single cached geometry that is rebuilt when a sample arrives and
+// otherwise just slides left, so the whole grid costs two draw calls a frame.
+struct TileGrid {
+    int cols = 1, rows = 1;
+    float x = 0, y = 0, cw = 0, ch = 0, gap = 0, label = 0;
+    R cell(uint32_t i) const { return {x + (i % cols) * (cw + gap), y + (i / cols) * (ch + gap), cw, ch}; }
+    R graph(uint32_t i) const {
+        R c = cell(i);
+        return {c.x, c.y + label, c.w, c.h - label};
+    }
+};
+
+static TileGrid tileGrid(const R& r, uint32_t n) {
+    TileGrid g;
+    g.x = r.x;
+    g.y = r.y;
+    g.gap = n > 64 ? 3.f : 5.f;
+    float best = 1e9f;
+    for (int c = 1; c <= static_cast<int>(n); c++) {
+        int rows = (static_cast<int>(n) + c - 1) / c;
+        float cw = floorf((r.w - g.gap * (c - 1)) / c), ch = floorf((r.h - g.gap * (rows - 1)) / rows);
+        if (cw < 8 || ch < 8) continue;
+        // Wide, short tiles read best as graphs; a ragged last row costs a little.
+        float score = fabsf(logf(cw / ch / 1.8f)) + (c * rows - static_cast<int>(n)) * 0.25f;
+        if (score < best) { best = score; g.cols = c; g.rows = rows; g.cw = cw; g.ch = ch; }
+    }
+    g.label = (g.ch >= 38 && g.cw >= 52) ? 16.f : 0.f;
+    return g;
+}
+
+static struct {
+    ComPtr<ID2D1GeometryRealization> fill, line;
+    ComPtr<ID2D1LinearGradientBrush> fillBrush, lineBrush;
+    int host = 0;
+    uint64_t epoch = 0, n = ~0ull;
+    uint32_t theme = 0, logical = 0;
+    R r;
+    double window = 0, base = 0;   // base: pixel position of the tiles' right edge when the geometry was built
+} g_tiles;
+
+static void resetTiles() {
+    g_tiles.fill.Reset();
+    g_tiles.line.Reset();
+    g_tiles.fillBrush.Reset();
+    g_tiles.lineBrush.Reset();
+    g_tiles.n = ~0ull;
+}
+
+// A vertical gradient that repeats once per row of tiles: bright at the top of
+// each graph, plain at its foot, like the big graphs.
+static ComPtr<ID2D1LinearGradientBrush> tileBrush(float y0, float period, float graphH, const D2D1_COLOR_F& top,
+                                                  const D2D1_COLOR_F& bottom) {
+    D2D1_GRADIENT_STOP stops[3] = {{0.f, top}, {graphH / period, bottom}, {1.f, bottom}};
+    ComPtr<ID2D1GradientStopCollection1> coll;
+    ComPtr<ID2D1LinearGradientBrush> b;
+    if (SUCCEEDED(G.dc->CreateGradientStopCollection(stops, 3, D2D1_COLOR_SPACE_SCRGB, D2D1_COLOR_SPACE_SCRGB,
+                                                     D2D1_BUFFER_PRECISION_16BPC_FLOAT, D2D1_EXTEND_MODE_WRAP,
+                                                     D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, &coll)))
+        G.dc->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, y0), D2D1::Point2F(0, y0 + period)), coll.Get(), &b);
+    return b;
+}
+
+static void buildTiles(const Host& h, const TileGrid& g, double window, double tRight, float margin) {
+    auto& T = g_tiles;
+    T.fill.Reset();
+    T.line.Reset();
+    const double pps = g.cw / window;
+    T.base = floor(tRight * pps);
+    const float gh = g.ch - g.label;
+
+    // Peak-preserving buckets one pixel wide, aligned to absolute time so the
+    // shape does not shimmer as it scrolls. The same buckets serve every tile.
+    struct Bucket {
+        float x;          // from the tile's left edge
+        uint64_t a, e;    // samples [a, e)
+        bool brk;         // the stream was interrupted before this one
+    };
+    static std::vector<Bucket> buckets;
+    buckets.clear();
+    const double gapSec = std::max(1.0, h.interval * 6.0);
+    double prevT = 0;
+    int64_t prevB = INT64_MIN;
+    for (uint64_t i = firstVisible(h, tRight - window - 2.0 / pps); i < h.n; i++) {
+        double tt = h.timeAt(i);
+        int64_t b = static_cast<int64_t>(floor(tt * pps));
+        bool brk = !buckets.empty() && tt - prevT > gapSec;
+        prevT = tt;
+        if (b == prevB && !brk) {
+            buckets.back().e = i + 1;
+            continue;
+        }
+        prevB = b;
+        float x = static_cast<float>(b + 0.5 - T.base) + g.cw;
+        buckets.push_back({std::clamp(x, -margin, g.cw + margin), i, i + 1, brk});
+    }
+    if (buckets.size() < 2) return;
+
+    ComPtr<ID2D1PathGeometry> area, line;
+    ComPtr<ID2D1GeometrySink> as, ls;
+    if (FAILED(G.factory->CreatePathGeometry(&area)) || FAILED(G.factory->CreatePathGeometry(&line)) ||
+        FAILED(area->Open(&as)) || FAILED(line->Open(&ls)))
+        return;
+    static std::vector<D2D1_POINT_2F> pts;
+    bool any = false;
+    for (uint32_t c = 0; c < h.logical; c++) {
+        const R gr = g.graph(c);
+        const float foot = gr.b();
+        size_t k = 0;
+        while (k < buckets.size()) {
+            pts.clear();
+            do {
+                const Bucket& bk = buckets[k];
+                uint8_t v = 0;
+                for (uint64_t i = bk.a; i < bk.e; i++) v = std::max(v, h.coreHist[(i & (CAP - 1)) * h.logical + c]);
+                pts.push_back(D2D1::Point2F(gr.x + bk.x, foot - 0.5f - v / 255.f * (gh - 1.5f)));
+                k++;
+            } while (k < buckets.size() && !buckets[k].brk);
+            if (pts.size() < 2) continue;
+            any = true;
+            as->BeginFigure(D2D1::Point2F(pts.front().x, foot), D2D1_FIGURE_BEGIN_FILLED);
+            as->AddLines(pts.data(), static_cast<UINT32>(pts.size()));
+            as->AddLine(D2D1::Point2F(pts.back().x, foot));
+            as->EndFigure(D2D1_FIGURE_END_CLOSED);
+            ls->BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+            ls->AddLines(&pts[1], static_cast<UINT32>(pts.size() - 1));
+            ls->EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+    }
+    as->Close();
+    ls->Close();
+    if (!any) return;
+    const float tol = D2D1_DEFAULT_FLATTENING_TOLERANCE;
+    G.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    G.dc->CreateFilledGeometryRealization(area.Get(), tol, &T.fill);
+    G.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    G.dc->CreateStrokedGeometryRealization(line.Get(), tol, 1.25f, G.round.Get(), &T.line);
+}
+
+// shown: the per-processor readings for the labels (refreshed a few times a second).
+static void coreTiles(const Host& h, const R& r, double window, double tRight, const std::vector<float>& shown) {
+    if (!h.logical || h.coreHist.size() != CAP * h.logical) return;
+    const TileGrid g = tileGrid(r, h.logical);
+    if (g.cw < 8) return;
+    const float gh = g.ch - g.label;
+
+    // Static layer: the tiles themselves and their labels.
+    for (uint32_t c = 0; c < h.logical; c++) {
+        R cell = g.cell(c);
+        rfill(cell, 4, col(pal::bg, 0.62f));
+        if (g.label > 0) {
+            float v = c < shown.size() ? shown[c] : 0.f;
+            text(cell.x + 6, cell.y + 1, F_SMALL, col(pal::faint), fmt(L"%u", c));
+            text(cell.r() - 6, cell.y + 1, F_SMALL, col(v >= 60 ? pal::text : v >= 15 ? 0xB4BBCB : pal::dim),
+                 fmt(L"%.0f%%", v), 2);
+        } else if (g.cw >= 40 && g.ch >= 24) {
+            text(cell.x + 5, cell.y, F_SMALL, col(pal::faint, 0.8f), fmt(L"%u", c));   // no room for a heading: just which one it is
+        }
+    }
+    if (g_pass != 1) return;
+    Dyn dyn;
+
+    // A busy processor's tile lights up as a whole, so hot spots show at a glance.
+    for (uint32_t c = 0; c < h.logical && c < h.last.cores.size(); c++) {
+        float f = std::clamp(h.last.cores[c] / 100.f, 0.f, 1.f);
+        if (f > 0.03f) rfill(g.cell(c), 4, acc(pal::cpu, 0.012f + 0.085f * f * f, f * 0.35f));
+    }
+
+    auto& T = g_tiles;
+    const double pps = g.cw / window, X = tRight * pps;
+    const float margin = g.gap >= 5 ? 2.f : 1.f;
+    bool layout = T.host != h.id || T.epoch != h.epoch || T.logical != h.logical || T.r.x != r.x || T.r.y != r.y ||
+                  T.r.w != r.w || T.r.h != r.h || T.window != window;
+    if (layout || T.theme != G.theme || !T.lineBrush) {
+        T.lineBrush = tileBrush(g.y + g.label, g.ch + g.gap, gh, acc(pal::cpu, 1.f, 1.f), acc(pal::cpu, 1.f, 0.f));
+        T.fillBrush = tileBrush(g.y + g.label, g.ch + g.gap, gh, acc(pal::cpu, 0.30f, 0.35f), acc(pal::cpu, 0.03f, 0.f));
+    }
+    if (layout || T.theme != G.theme || T.n != h.n || X - T.base > margin || X < T.base) {
+        T.host = h.id; T.epoch = h.epoch; T.logical = h.logical; T.r = r; T.window = window; T.theme = G.theme;
+        T.n = h.n;
+        double tb = nowSec();
+        buildTiles(h, g, window, tRight, margin);
+        g_buildAcc += nowSec() - tb;
+        g_buildCount++;
+    }
+    if (T.fill && T.line && T.fillBrush && T.lineBrush) {
+        D2D1_MATRIX_3X2_F old;
+        G.dc->GetTransform(&old);
+        G.dc->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(T.base - X), 0) * old);
+        G.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        G.dc->DrawGeometryRealization(T.fill.Get(), T.fillBrush.Get());
+        G.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        G.dc->DrawGeometryRealization(T.line.Get(), T.lineBrush.Get());
+        G.dc->SetTransform(old);
+    }
+    // The curves overhang their tiles by a pixel or two while sliding; the
+    // gaps between columns are repainted to trim them.
+    const float gridH = g.rows * g.ch + (g.rows - 1) * g.gap;
+    for (int k = 0; k <= g.cols; k++) fill({g.x + k * (g.cw + g.gap) - g.gap, g.y, g.gap, gridH}, col(pal::panel));
+
+    for (uint32_t c = 0; c < h.logical; c++) {
+        R cell = g.cell(c);
+        if (!hover(cell)) continue;
+        rstroke(cell, 4, col(0xFFFFFF, 0.16f));
+        uint64_t idx;
+        float x;
+        if (graphProbe(h, cell, window, tRight, idx, x))
+            tooltip(g.graph(c), x, {{pal::dim, fmt(L"%.1f s ago", tRight - h.timeAt(idx))},
+                                    {pal::cpu, fmt(L"CPU %u   %.0f%%", c,
+                                                   h.coreHist[(idx & (CAP - 1)) * h.logical + c] / 2.55f)}});
+        break;
+    }
+}
+
+// ---- logical processors, the other way: a heat map ---------------------------
+// One row per processor, time running left to right, colour for load. An FP16
+// bitmap is used as a ring buffer of columns, one per sample, so a new sample
+// uploads one column and every frame is a single stretched blit.
 static struct Heat {
     ComPtr<ID2D1Bitmap1> bmp;
     int host = 0;
@@ -877,10 +1160,10 @@ static void heatRange(const Host& h, uint64_t from, uint64_t to) {
     }
 }
 
-static void drawHeat(const Host& h, const R& r, double window, double tRight) {
+static void coreHeat(const Host& h, const R& r, double window, double tRight) {
     if (g_pass != 1) return;
     Dyn dyn;
-    if (!h.logical || h.coreHist.size() != CAP * h.logical || h.n < 2) return;
+    if (!h.logical || h.coreHist.size() != CAP * h.logical || h.n < 2 || r.w < 8 || r.h < 8) return;
     bool full = !g_heat.bmp || g_heat.host != h.id || g_heat.epoch != h.epoch || g_heat.rows != h.logical ||
                 g_heat.theme != G.theme || h.n < g_heat.n || h.n - g_heat.n > CAP / 2;
     if (full) {
@@ -918,10 +1201,20 @@ static void drawHeat(const Host& h, const R& r, double window, double tRight) {
         G.dc->DrawBitmap(g_heat.bmp.Get(), &dst, 1.f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &src);
         i = segEnd;
     }
-    float rowH = r.h / h.logical;
+    const float rowH = r.h / h.logical;
     if (rowH >= 5.f)
         for (uint32_t c = 1; c < h.logical; c++) fill({r.x, r.y + rowH * c - 0.5f, r.w, 1}, col(pal::panel, 0.7f));
     clipPop();
+
+    // Which processor, and how busy it was, under the pointer.
+    uint64_t idx;
+    float x;
+    if (graphProbe(h, r, window, tRight, idx, x)) {
+        const uint32_t c = std::min(h.logical - 1, static_cast<uint32_t>((in.my - r.y) / rowH));
+        rstroke({r.x, r.y + rowH * c, r.w, std::max(2.f, rowH)}, 0, col(0xFFFFFF, 0.22f));
+        tooltip(r, x, {{pal::dim, fmt(L"%.1f s ago", tRight - h.timeAt(idx))},
+                       {pal::cpu, fmt(L"CPU %u   %.0f%%", c, h.coreHist[(idx & (CAP - 1)) * h.logical + c] / 2.55f)}});
+    }
 }
 
 // ------------------------------------------------------------- UI state ----
@@ -933,8 +1226,487 @@ static int g_rateIdx = 2;                    // 2 / 5 / 10 / 20 Hz
 static const int kRates[] = {500, 200, 100, 50};
 static int g_sortCol = 2;
 static bool g_sortDesc = true;
-static float g_scroll = 0, g_scrollTarget = 0;
+static int g_coresView = 0;                  // logical processors: 0 = a graph each, 1 = heat map
+static int g_chipLevel = 2;                  // health chips on the panels: 0 none, 1 warnings only, 2 notes as well
 static bool g_showStats = false;
+
+// ------------------------------------------------------------- layout ----
+// The window is tiled with panes. The arrangement is a tree: a split lays its
+// children out side by side or one above the other, and a leaf shows one pane
+// (or several list views as tabs). Dragging a pane by its heading moves it,
+// dragging the gap between two neighbours resizes them, and everything keeps
+// its share of the window when the window changes size.
+enum Pane { P_MACHINES, P_CPU, P_CORES, P_MEMORY, P_GPU, P_DISK, P_NET, P_PROCS, P_FILES, P_HEALTH, P_COUNT };
+static const wchar_t* kPaneName[P_COUNT] = {L"Machines", L"CPU", L"Logical processors", L"Memory", L"GPU",
+                                            L"Disks", L"Network", L"Processes", L"Files", L"Health"};
+static const char* kPaneKey[P_COUNT] = {"machines", "cpu", "cores", "memory", "gpu", "disk", "net", "procs", "files", "health"};
+static bool isList(int pane) { return pane >= P_PROCS; }
+
+static float g_scroll[P_COUNT] = {}, g_scrollTarget[P_COUNT] = {};
+static void resetScroll() {
+    for (int i = P_PROCS; i < P_COUNT; i++) g_scroll[i] = g_scrollTarget[i] = 0;
+}
+
+struct Node {
+    bool leaf = true, vert = false;   // vert: children stacked top to bottom
+    float size = 1;                   // share of the parent's length, relative to its siblings
+    std::vector<int> panes;           // leaf only
+    int active = 0;                   // which of them is on show
+    std::vector<std::unique_ptr<Node>> kids;
+    R r;                              // where it was put this frame
+};
+static std::unique_ptr<Node> g_root;
+static float g_machinesW = 252;       // the machine list keeps a width of its own instead of a share
+static uint32_t g_layoutRev = 1;      // bumped whenever the arrangement changes
+constexpr float GAP = 10;
+
+static std::unique_ptr<Node> leafNode(std::initializer_list<int> panes, float size = 1) {
+    auto n = std::make_unique<Node>();
+    n->panes = panes;
+    n->size = size;
+    return n;
+}
+static std::unique_ptr<Node> splitNode(bool vert, float size, std::vector<std::unique_ptr<Node>> kids) {
+    auto n = std::make_unique<Node>();
+    n->leaf = false;
+    n->vert = vert;
+    n->size = size;
+    n->kids = std::move(kids);
+    return n;
+}
+static std::unique_ptr<Node> defaultLayout() {
+    auto row = [](std::unique_ptr<Node> a, std::unique_ptr<Node> b, float size) {
+        std::vector<std::unique_ptr<Node>> k;
+        k.push_back(std::move(a));
+        k.push_back(std::move(b));
+        return splitNode(false, size, std::move(k));
+    };
+    std::vector<std::unique_ptr<Node>> graphs;
+    graphs.push_back(row(leafNode({P_CPU}, 1.7f), leafNode({P_CORES}, 1.f), 1.2f));
+    graphs.push_back(row(leafNode({P_MEMORY}, 1.f), leafNode({P_GPU}, 2.f), 1.0f));
+    graphs.push_back(row(leafNode({P_DISK}), leafNode({P_NET}), 0.85f));
+    std::vector<std::unique_ptr<Node>> cols;
+    cols.push_back(leafNode({P_MACHINES}));
+    cols.push_back(splitNode(true, 0.6f, std::move(graphs)));
+    cols.push_back(leafNode({P_PROCS, P_FILES, P_HEALTH}, 0.4f));
+    return splitNode(false, 1, std::move(cols));
+}
+
+static Node* leafOf(Node& n, int pane) {
+    if (n.leaf) return std::find(n.panes.begin(), n.panes.end(), pane) != n.panes.end() ? &n : nullptr;
+    for (auto& k : n.kids)
+        if (Node* l = leafOf(*k, pane)) return l;
+    return nullptr;
+}
+static Node* leafOf(int pane) { return g_root ? leafOf(*g_root, pane) : nullptr; }
+static void leavesOf(Node& n, std::vector<Node*>& out) {
+    if (n.leaf) { out.push_back(&n); return; }
+    for (auto& k : n.kids) leavesOf(*k, out);
+}
+static uint32_t shownPanes() {
+    uint32_t m = 0;
+    std::vector<Node*> ls;
+    if (g_root) leavesOf(*g_root, ls);
+    for (Node* l : ls)
+        for (int p : l->panes) m |= 1u << p;
+    return m;
+}
+static Node* parentOf(Node& n, const Node* target, size_t& index) {
+    if (n.leaf) return nullptr;
+    for (size_t i = 0; i < n.kids.size(); i++) {
+        if (n.kids[i].get() == target) { index = i; return &n; }
+        if (Node* p = parentOf(*n.kids[i], target, index)) return p;
+    }
+    return nullptr;
+}
+
+// Tidy up after a change: empty leaves go, a split with one child becomes that
+// child, and a split inside a split of the same direction is folded into it.
+static bool normalize(std::unique_ptr<Node>& n) {
+    if (n->leaf) {
+        if (n->panes.empty()) return false;
+        n->active = std::clamp(n->active, 0, static_cast<int>(n->panes.size()) - 1);
+        return true;
+    }
+    for (size_t i = 0; i < n->kids.size();) {
+        if (!normalize(n->kids[i])) { n->kids.erase(n->kids.begin() + i); continue; }
+        Node& k = *n->kids[i];
+        if (!k.leaf && k.vert == n->vert) {
+            float sum = 0;
+            for (auto& g : k.kids) sum += g->size;
+            std::vector<std::unique_ptr<Node>> moved = std::move(k.kids);
+            const float share = k.size;
+            n->kids.erase(n->kids.begin() + i);
+            for (size_t j = 0; j < moved.size(); j++) {
+                moved[j]->size = sum > 0 ? share * moved[j]->size / sum : share;
+                n->kids.insert(n->kids.begin() + i + j, std::move(moved[j]));
+            }
+            i += moved.size();
+            continue;
+        }
+        i++;
+    }
+    if (n->kids.empty()) return false;
+    if (n->kids.size() == 1) {
+        std::unique_ptr<Node> only = std::move(n->kids[0]);
+        only->size = n->size;
+        n = std::move(only);
+    }
+    return true;
+}
+
+// The machine list, and anything stacked in its column, is as wide as the
+// user made it rather than a share of the window.
+static bool pinned(const Node& n) {
+    if (n.leaf) return std::find(n.panes.begin(), n.panes.end(), static_cast<int>(P_MACHINES)) != n.panes.end();
+    if (!n.vert) return false;
+    for (auto& k : n.kids)
+        if (k->leaf && pinned(*k)) return true;
+    return false;
+}
+static float minLen(const Node& n, bool vertical) {
+    if (n.leaf) return vertical ? 96.f : pinned(n) ? 200.f : 150.f;
+    float v = 0;
+    if (n.vert == vertical) {
+        for (auto& k : n.kids) v += minLen(*k, vertical);
+        v += GAP * (n.kids.size() - 1);
+    } else {
+        for (auto& k : n.kids) v = std::max(v, minLen(*k, vertical));
+    }
+    return v;
+}
+static void place(Node& n, const R& r) {
+    n.r = r;
+    if (n.leaf) return;
+    const size_t k = n.kids.size();
+    const float total = (n.vert ? r.h : r.w) - GAP * (k - 1);
+    float fixed = 0, sum = 0;
+    for (auto& c : n.kids) {
+        if (!n.vert && pinned(*c)) fixed += std::min(g_machinesW, total * 0.6f);
+        else sum += c->size;
+    }
+    float pos = n.vert ? r.y : r.x;
+    const float end = n.vert ? r.b() : r.r();
+    for (size_t i = 0; i < k; i++) {
+        Node& c = *n.kids[i];
+        const float len = (!n.vert && pinned(c)) ? std::min(g_machinesW, total * 0.6f)
+                                                 : sum > 0 ? (total - fixed) * c.size / sum : 0.f;
+        const float next = i + 1 == k ? end : floorf(pos + len + 0.5f);
+        place(c, n.vert ? R{r.x, pos, r.w, next - pos} : R{pos, r.y, next - pos, r.h});
+        pos = next + GAP;
+    }
+}
+
+// The arrangement as text, for settings.ini: H(...) and V(...) for splits,
+// pane names joined by + for a leaf, each followed by :size.
+static std::string layoutText(const Node& n) {
+    std::string s;
+    if (n.leaf) {
+        for (size_t i = 0; i < n.panes.size(); i++) s += (i ? "+" : "") + std::string(kPaneKey[n.panes[i]]);
+        if (n.panes.size() > 1) s += "@" + std::to_string(n.active);
+    } else {
+        s += n.vert ? "V(" : "H(";
+        for (size_t i = 0; i < n.kids.size(); i++) s += (i ? "," : "") + layoutText(*n.kids[i]);
+        s += ")";
+    }
+    char b[32];
+    snprintf(b, sizeof(b), ":%.5g", n.size);
+    return s + b;
+}
+static std::unique_ptr<Node> parseNode(const char*& p, uint32_t& seen, int depth = 0) {
+    if (depth > 12) return nullptr;
+    auto n = std::make_unique<Node>();
+    if ((*p == 'H' || *p == 'V') && p[1] == '(') {
+        n->leaf = false;
+        n->vert = *p == 'V';
+        p += 2;
+        for (;;) {
+            auto k = parseNode(p, seen, depth + 1);
+            if (!k) return nullptr;
+            n->kids.push_back(std::move(k));
+            if (*p == ',') { p++; continue; }
+            if (*p == ')') { p++; break; }
+            return nullptr;
+        }
+    } else {
+        for (;;) {
+            int found = -1;
+            for (int i = 0; i < P_COUNT && found < 0; i++) {
+                const size_t len = strlen(kPaneKey[i]);
+                if (strncmp(p, kPaneKey[i], len) == 0 && !isalpha(static_cast<unsigned char>(p[len]))) { found = i; p += len; }
+            }
+            if (found < 0 || ((seen >> found) & 1)) return nullptr;   // unknown, or the same pane twice
+            seen |= 1u << found;
+            n->panes.push_back(found);
+            if (*p == '+') { p++; continue; }
+            break;
+        }
+        if (n->panes.size() > 1)
+            for (int pane : n->panes)
+                if (!isList(pane)) return nullptr;   // only the list views share a pane as tabs
+        if (*p == '@') {
+            char* e = nullptr;
+            n->active = static_cast<int>(strtol(p + 1, &e, 10));
+            p = e;
+        }
+    }
+    if (*p != ':') return nullptr;
+    char* e = nullptr;
+    n->size = strtof(p + 1, &e);
+    p = e;
+    if (!(n->size > 1e-4f && n->size < 1e6f)) return nullptr;
+    return n;
+}
+static std::unique_ptr<Node> parseLayout(const std::string& s) {
+    const char* p = s.c_str();
+    uint32_t seen = 0;
+    std::unique_ptr<Node> n = parseNode(p, seen);
+    if (!n || *p || !(seen & (1u << P_MACHINES)) || !normalize(n)) return nullptr;
+    return n;
+}
+
+// ---- changing the arrangement ----
+struct Drop {
+    Node* leaf = nullptr;
+    int side = -1;   // of the leaf: 0 left, 1 right, 2 above, 3 below, 4 join its tabs, 5 swap; of everything: 6 left, 7 right, 8 top, 9 bottom
+    R show;          // where the pane would land
+};
+
+static void insertPane(int pane, const Drop& d) {
+    if (d.side == 4) {
+        d.leaf->panes.push_back(pane);
+        d.leaf->active = static_cast<int>(d.leaf->panes.size()) - 1;
+        return;
+    }
+    auto leaf = leafNode({pane});
+    const bool vertical = d.side == 2 || d.side == 3 || d.side >= 8;
+    const bool after = d.side == 1 || d.side == 3 || d.side == 7 || d.side == 9;
+    auto pair = [&](std::unique_ptr<Node> old, float size) {
+        std::vector<std::unique_ptr<Node>> k;
+        k.push_back(std::move(after ? old : leaf));
+        k.push_back(std::move(after ? leaf : old));
+        return splitNode(vertical, size, std::move(k));
+    };
+    if (d.side >= 6) {   // along a whole edge of the window
+        leaf->size = 0.3f;
+        g_root->size = 1;
+        g_root = pair(std::move(g_root), 1);
+        return;
+    }
+    size_t idx = 0;
+    Node* parent = parentOf(*g_root, d.leaf, idx);
+    if (parent && parent->vert == vertical) {
+        if (!vertical && pinned(*d.leaf)) {
+            // The neighbour keeps its own width; the newcomer gets an average share of the rest.
+            float sum = 0;
+            int n = 0;
+            for (auto& k : parent->kids)
+                if (!pinned(*k)) { sum += k->size; n++; }
+            leaf->size = n ? sum / n : 1.f;
+        } else {
+            leaf->size = d.leaf->size * 0.5f;
+            d.leaf->size *= 0.5f;
+        }
+        parent->kids.insert(parent->kids.begin() + idx + (after ? 1 : 0), std::move(leaf));
+        return;
+    }
+    std::unique_ptr<Node>& slot = parent ? parent->kids[idx] : g_root;
+    const float size = slot->size;
+    slot->size = 1;
+    slot = pair(std::move(slot), size);
+}
+
+static void removePane(int pane) {
+    if (Node* l = leafOf(pane)) {
+        const int at = static_cast<int>(std::find(l->panes.begin(), l->panes.end(), pane) - l->panes.begin());
+        l->panes.erase(l->panes.begin() + at);
+        if (l->active >= at) l->active--;   // the tab to its left takes over
+        l->active = std::clamp(l->active, 0, std::max(0, static_cast<int>(l->panes.size()) - 1));
+    }
+}
+
+static void applyDrop(int pane, bool group, const Drop& d) {
+    Node* src = leafOf(pane);
+    if (!src || d.side < 0) return;
+    if (d.side == 5) {
+        std::swap(src->panes, d.leaf->panes);
+        std::swap(src->active, d.leaf->active);
+    } else {
+        // The pane goes first; with group, the tabs it shared a pane with follow it.
+        const std::vector<int> all = group ? src->panes : std::vector<int>{pane};
+        for (int p : all) removePane(p);
+        insertPane(pane, d);
+        if (Node* now = leafOf(pane)) {
+            for (int p : all)
+                if (p != pane) now->panes.push_back(p);
+            std::sort(now->panes.begin(), now->panes.end());   // tabs keep their usual order
+            now->active = static_cast<int>(std::find(now->panes.begin(), now->panes.end(), pane) - now->panes.begin());
+        }
+        normalize(g_root);
+    }
+    g_layoutRev++;
+}
+
+// Put a hidden pane back somewhere sensible: a list view joins the other
+// lists, anything else takes half of the largest pane.
+static void showPane(int pane) {
+    if (!g_root || leafOf(pane)) return;
+    std::vector<Node*> ls;
+    leavesOf(*g_root, ls);
+    Drop d;
+    float best = -1;
+    for (Node* l : ls)
+        if (isList(pane) && isList(l->panes[0])) { d.leaf = l; d.side = 4; break; }
+    // A graph goes among the graphs if there are any; failing that, beside whatever is largest.
+    for (int pass = 0; pass < 2 && !d.leaf; pass++)
+        for (Node* l : ls) {
+            if (pinned(*l) || (pass == 0 && isList(l->panes[0]) != isList(pane))) continue;
+            const float area = l->r.w * l->r.h;
+            if (area > best) { best = area; d.leaf = l; d.side = l->r.w > l->r.h * 1.4f ? 1 : 3; }
+        }
+    if (!d.leaf) d.side = 7;
+    insertPane(pane, d);
+    normalize(g_root);
+    g_layoutRev++;
+}
+static void hidePane(int pane) {
+    if (pane == P_MACHINES || !leafOf(pane)) return;
+    removePane(pane);
+    normalize(g_root);
+    g_layoutRev++;
+}
+
+// A pane being moved, or a gap being dragged.
+static struct {
+    int kind = 0;           // 0 nothing, 1 a gap, 2 a pane's heading is held, 3 a pane is on the move
+    Node* node = nullptr;   // gap: the split it belongs to,
+    size_t index = 0;       //      between this child and the next
+    float start = 0, a = 0, b = 0;
+    int pane = -1;
+    bool group = false;     // every tab of the pane's leaf moves with it
+    float px = 0, py = 0;   // where the button went down
+} g_drag;
+
+// A pane's heading doubles as its handle. With group, the handle moves all the
+// tabs that share the pane; a single tab is pulled out by its own title.
+static void grip(int pane, const R& r, bool group = false, bool hint = true) {
+    if (g_pass != 1 || g_drag.kind != 0) return;
+    if (hint && hover(r)) {
+        Dyn dyn;
+        for (int i = -1; i <= 1; i++) rfill({r.x + r.w * 0.5f + i * 7.f - 1.5f, r.y + 3, 3, 3}, 1.5f, col(0xFFFFFF, 0.16f));
+    }
+    for (auto& c : in.clicks)
+        if (c.button == 0 && r.has(c.x, c.y) && !g_block) {
+            g_drag.kind = 2;
+            g_drag.pane = pane;
+            g_drag.group = group;
+            g_drag.px = c.x;
+            g_drag.py = c.y;
+            break;   // the click itself is left for whatever else sits in the heading (a tab)
+        }
+}
+
+static Drop dropTarget(int pane, bool group, float mx, float my) {
+    Drop d;
+    if (!g_root) return d;
+    Node* src = leafOf(pane);
+    const R a = g_root->r;
+    if (!a.has(mx, my) || !src) return d;
+    const float edge = 14;
+    if (!g_root->leaf) {
+        if (mx < a.x + edge) { d.side = 6; d.show = {a.x, a.y, a.w * 0.22f, a.h}; }
+        else if (mx > a.r() - edge) { d.side = 7; d.show = {a.r() - a.w * 0.22f, a.y, a.w * 0.22f, a.h}; }
+        else if (my < a.y + edge) { d.side = 8; d.show = {a.x, a.y, a.w, a.h * 0.22f}; }
+        else if (my > a.b() - edge) { d.side = 9; d.show = {a.x, a.b() - a.h * 0.22f, a.w, a.h * 0.22f}; }
+        if (d.side >= 0) return d;
+    }
+    std::vector<Node*> ls;
+    leavesOf(*g_root, ls);
+    Node* best = nullptr;
+    float bestD = 1e9f;
+    for (Node* l : ls) {
+        const float dx = std::max({l->r.x - mx, 0.f, mx - l->r.r()}), dy = std::max({l->r.y - my, 0.f, my - l->r.b()});
+        if (dx + dy < bestD) { bestD = dx + dy; best = l; }
+    }
+    if (!best) return d;
+    const R& r = best->r;
+    const float fx = std::clamp((mx - r.x) / std::max(1.f, r.w), 0.f, 1.f), fy = std::clamp((my - r.y) / std::max(1.f, r.h), 0.f, 1.f);
+    const float dist[4] = {fx, 1 - fx, fy, 1 - fy};
+    int closest = 0;
+    for (int i = 1; i < 4; i++)
+        if (dist[i] < dist[closest]) closest = i;
+    const bool alone = group || src->panes.size() == 1;
+    int side = closest;
+    if (dist[closest] > 0.27f) {
+        if (best == src) return d;   // it is already there
+        bool lists = isList(pane);
+        for (int p : best->panes) lists = lists && isList(p);
+        if (lists) side = 4;
+        else if (alone) side = 5;
+    }
+    if (side <= 3 && best == src && alone) return d;
+    d.leaf = best;
+    d.side = side;
+    d.show = side == 0 ? R{r.x, r.y, r.w * 0.5f, r.h} : side == 1 ? R{r.x + r.w * 0.5f, r.y, r.w * 0.5f, r.h}
+           : side == 2 ? R{r.x, r.y, r.w, r.h * 0.5f} : side == 3 ? R{r.x, r.y + r.h * 0.5f, r.w, r.h * 0.5f} : r;
+    return d;
+}
+
+// Once a frame, before anything is placed: follow the mouse while something is
+// being dragged, and finish when the button comes up.
+static void updateDrag(bool modalOpen) {
+    if (!g_root) { g_drag.kind = 0; return; }
+    if (modalOpen) { g_drag.kind = 0; return; }
+    for (int k : in.keys)
+        if (k == VK_ESCAPE) g_drag.kind = 0;
+    if (g_drag.kind == 1) {
+        Node& n = *g_drag.node;
+        Node &ka = *n.kids[g_drag.index], &kb = *n.kids[g_drag.index + 1];
+        const float d = (n.vert ? in.my : in.mx) - g_drag.start;
+        const float lo = minLen(ka, n.vert), hi = g_drag.a + g_drag.b - minLen(kb, n.vert);
+        const float a = hi >= lo ? std::clamp(g_drag.a + d, lo, hi) : g_drag.a;
+        ka.size = a;
+        kb.size = g_drag.a + g_drag.b - a;
+        if (!n.vert && pinned(ka)) g_machinesW = ka.size;
+        if (!n.vert && pinned(kb)) g_machinesW = kb.size;
+        if (!in.down) { g_drag.kind = 0; g_layoutRev++; }
+    } else if (g_drag.kind == 2) {
+        if (!in.down) g_drag.kind = 0;
+        else if (fabsf(in.mx - g_drag.px) + fabsf(in.my - g_drag.py) > 7) g_drag.kind = 3;
+    } else if (g_drag.kind == 3 && !in.down) {
+        applyDrop(g_drag.pane, g_drag.group, dropTarget(g_drag.pane, g_drag.group, in.mx, in.my));
+        g_drag.kind = 0;
+    }
+}
+
+// The gaps between panes: highlight under the mouse, and start a resize on a press.
+static void gaps(Node& n, int& cursor) {
+    if (n.leaf) return;
+    for (size_t i = 0; i + 1 < n.kids.size(); i++) {
+        const R& a = n.kids[i]->r;
+        const R hit = n.vert ? R{n.r.x, a.b(), n.r.w, GAP} : R{a.r(), n.r.y, GAP, n.r.h};
+        const bool active = g_drag.kind == 1 && g_drag.node == &n && g_drag.index == i;
+        if (active || (g_drag.kind == 0 && hover(hit))) {
+            Dyn dyn;
+            cursor = n.vert ? 2 : 1;
+            const R line = n.vert ? R{hit.x + 8, hit.y + GAP * 0.5f - 1, hit.w - 16, 2} : R{hit.x + GAP * 0.5f - 1, hit.y + 8, 2, hit.h - 16};
+            rfill(line, 1, acc(pal::cpu, active ? 0.9f : 0.45f, 0.3f));
+        }
+        if (g_drag.kind == 0 && clicked(hit)) {
+            // From here on the children's sizes are their lengths in pixels, so the two
+            // neighbours can trade length while the rest stay exactly as they are.
+            for (auto& k : n.kids) k->size = std::max(1.f, n.vert ? k->r.h : k->r.w);
+            g_drag.kind = 1;
+            g_drag.node = &n;
+            g_drag.index = i;
+            g_drag.start = n.vert ? in.my : in.mx;
+            g_drag.a = n.kids[i]->size;
+            g_drag.b = n.kids[i + 1]->size;
+        }
+    }
+    for (auto& k : n.kids) gaps(*k, cursor);
+}
+
 static double g_frameMs = 0, g_fps = 0;
 static double g_prof[6] = {};   // ms, smoothed: static pass, dynamic pass, -, -, composite, end
 static void prof(int slot, double& t0) {
@@ -1017,13 +1789,22 @@ static R panel(const R& r, const std::wstring& title, uint32_t accent, const std
                const std::wstring& stats, int bigFont = F_BIG) {
     rfill(r, 12, col(pal::panel));
     rstroke(r, 12, col(pal::border));
+    // In a narrow pane the big readout gives way to the title: a smaller size
+    // first, and if that does not fit either it takes the place of the second line.
+    const float titleW = std::min(textW(F_TITLE, title), r.w - 32);
     float bw = big.empty() ? 0 : textW(bigFont, big);
+    if (bw && bigFont == F_BIG && bw > r.w - 32 - titleW - 12) {
+        bigFont = F_MED;
+        bw = textW(bigFont, big);
+    }
+    const bool bigBelow = bw && bw > r.w - 32 - titleW - 12;
+    if (bigBelow) bw = 0;
     float room = r.w - 32 - (bw ? bw + 14 : 0);
-    float tw = text(r.x + 16, r.y + 12, F_TITLE, acc(accent, 1.f, 0.25f), title);
-    text(r.x + 16 + tw + 10, r.y + 12, F_SMALL, col(pal::dim), fit(F_SMALL, sub, room - tw - 10));
-    text(r.x + 16, r.y + 31, F_SMALL, col(pal::dim), fit(F_SMALL, stats, room));
-    if (!big.empty())
-        text(r.r() - 16, r.y + (bigFont == F_BIG ? 7 : 16), bigFont, acc(accent, 1.f, 0.35f), big, 2);
+    float tw = text(r.x + 16, r.y + 12, F_TITLE, acc(accent, 1.f, 0.25f), fit(F_TITLE, title, r.w - 32));
+    if (room - tw - 10 >= 40) text(r.x + 16 + tw + 10, r.y + 12, F_SMALL, col(pal::dim), fit(F_SMALL, sub, room - tw - 10));
+    if (bigBelow) text(r.x + 16, r.y + 31, F_SMALL, acc(accent, 1.f, 0.25f), fit(F_SMALL, big, room));
+    else text(r.x + 16, r.y + 31, F_SMALL, col(pal::dim), fit(F_SMALL, stats, room));
+    if (bw) text(r.r() - 16, r.y + (bigFont == F_BIG ? 7 : 16), bigFont, acc(accent, 1.f, 0.35f), big, 2);
     return {r.x + 12, r.y + 58, r.w - 24, std::max(8.f, r.h - 70)};
 }
 
@@ -1035,7 +1816,21 @@ static uint64_t gkey(const Host& h, int slot, int variant = 0) {
 // Adding and removing machines happens in the app's own UI. A dialog is drawn
 // entirely in the per-frame pass, so it sits above the graphs, which keep
 // running dimmed underneath.
-enum { M_NONE, M_ADD, M_REMOVE };
+enum { M_NONE, M_ADD, M_REMOVE, M_PURGE, M_SETTINGS };
+constexpr wchar_t kVersion[] = L"0.2.0";
+
+static bool isElevated() {
+    static const bool yes = [] {
+        HANDLE t = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return false;
+        TOKEN_ELEVATION e{};
+        DWORD n = 0;
+        const bool ok = GetTokenInformation(t, TokenElevation, &e, sizeof(e), &n) && e.TokenIsElevated;
+        CloseHandle(t);
+        return ok;
+    }();
+    return yes;
+}
 
 struct TextField {
     std::wstring text;
@@ -1052,6 +1847,10 @@ static struct {
     std::wstring removeName, removeComputer;
     int copied = 0;              // which setup command was copied last: 1 SSH, 2 WinRM, -1 failed
     double copiedAt = -100;
+    int purgeId = 0;             // clear standby memory: which machine, and what was on show when asked
+    std::wstring purgeName;
+    double purgeBytes = 0;
+    bool purgeCan = false;
 } g_modal;
 static std::atomic<int> g_copied{0};      // window thread -> UI: the clipboard now holds a setup command
 static std::atomic<int> g_askRemove{0};   // window thread -> UI: ask before removing this machine
@@ -1188,6 +1987,122 @@ static void modal(double now) {
         return;
     }
 
+    if (g_modal.kind == M_PURGE) {
+        // Windows only lets an administrator do this. That is always the case
+        // on a remote machine that offers it; this PC may need a restart first.
+        const bool can = g_modal.purgeCan;
+        R box{(G.W - 500) * 0.5f, std::max(20.f, (G.H - (can ? 228.f : 258.f)) * 0.5f - 20), 500, can ? 228.f : 258.f};
+        rfill(box, 14, col(0x0F131B));
+        rstroke(box, 14, col(0x2A3550));
+        text(box.x + 26, box.y + 22, F_MED, col(pal::text),
+             fit(F_MED, L"Clear standby memory on " + g_modal.purgeName + L"?", box.w - 52));
+        float y = box.y + 60;
+        auto line = [&](const std::wstring& s, const D2D1_COLOR_F& c) {
+            text(box.x + 26, y, F_BODY, c, s);
+            y += 22;
+        };
+        line(bytesStr(g_modal.purgeBytes) + L" of cached file data will be dropped from memory.", col(pal::dim));
+        line(L"Nothing is lost: it is read from disk again when next needed,", col(pal::dim));
+        line(L"so that machine can be slower for a while. Standby memory", col(pal::dim));
+        line(L"already counts as available, so programs gain no extra room.", col(pal::dim));
+        if (!can) {
+            y += 8;
+            line(L"Farsight has to be running as administrator to do this here.", acc(pal::warn, 1.f));
+        }
+        const float okW = can ? 116.f : 216.f;
+        R ok{box.r() - 26 - okW, box.b() - 24 - 36, okW, 36};
+        R cancel{ok.x - 10 - 116, ok.y, 116, 36};
+        bool yes = button(ok, can ? L"Clear" : L"Restart as administrator", 1) || (enter && can);
+        bool no = button(cancel, L"Cancel") || esc;
+        if (yes) post(new UiReq{can ? REQ_PURGE : REQ_ELEVATE, g_modal.purgeId});
+        if (yes || no) g_modal.kind = M_NONE;
+        return;
+    }
+
+    if (g_modal.kind == M_SETTINGS) {
+        const float bh = std::min(596.f, G.H - 24);
+        R box{(G.W - 640) * 0.5f, (G.H - bh) * 0.5f, 640, bh};
+        rfill(box, 14, col(0x0F131B));
+        rstroke(box, 14, col(0x2A3550));
+        const float x0 = box.x + 28, w = box.w - 56;
+        float y = box.y + 22;
+        text(x0, y, F_MED, col(pal::text), L"Settings");
+        y += 40;
+        auto section = [&](const wchar_t* title) {
+            const float tw = text(x0, y, F_TITLE, col(pal::faint), title);
+            fill({x0 + tw + 10, y + 8, w - tw - 10, 1}, col(pal::border));
+            y += 26;
+        };
+        auto choice = [&](const wchar_t* label, const std::vector<std::wstring>& items, int cur, const std::wstring& hint) {
+            text(x0, y + 6, F_BODY, col(pal::dim), label);
+            float endX = 0;
+            const int v = segmentedAt(x0 + 150, y, items, cur, endX);
+            text(endX + 12, y + 7, F_SMALL, col(pal::faint), fit(F_SMALL, hint, x0 + w - endX - 12));
+            y += 36;
+            return v;
+        };
+        section(L"DISPLAY");
+        if (int v = choice(L"Time window", {L"30 s", L"1 min", L"5 min"}, g_windowIdx, L"how much history the graphs show"); v >= 0)
+            g_windowIdx = v;
+        if (int v = choice(L"Sample rate", {L"2 Hz", L"5 Hz", L"10 Hz", L"20 Hz"}, g_rateIdx, L"readings a second, on every machine"); v >= 0) {
+            g_rateIdx = v;
+            g_intervalMs = kRates[v];
+        }
+        if (int v = choice(L"HDR intensity", {L"Off", L"Subtle", L"Vivid", L"Max"}, g_hdrLevel,
+                           G.hdr ? L"how far colours go above SDR white" : L"this display is in SDR mode");
+            v >= 0) {
+            g_hdrLevel = v;
+            applyTheme();
+        }
+        if (int v = choice(L"Processors", {L"Graphs", L"Heat map"}, g_coresView, L"or right-click that pane"); v >= 0) g_coresView = v;
+        if (int v = choice(L"Health chips", {L"Off", L"Warnings", L"Notes too"}, g_chipLevel, L"flags on the pane concerned"); v >= 0)
+            g_chipLevel = v;
+        if (int v = choice(L"Frame time", {L"Hidden", L"Shown"}, g_showStats ? 1 : 0, L"also F3"); v >= 0) g_showStats = v == 1;
+
+        y += 6;
+        section(L"PANES");
+        {
+            const uint32_t shown = shownPanes();
+            float px = x0;
+            for (int p = P_CPU; p < P_COUNT; p++) {
+                const float pw = textW(F_BODY, kPaneName[p]) + 26;
+                if (px + pw > x0 + w) { px = x0; y += 36; }
+                R pill{px, y, pw, 28};
+                const bool on = (shown >> p) & 1, hov = hover(pill);
+                rfill(pill, 8, on ? acc(pal::cpu, hov ? 0.26f : 0.16f, 0.1f) : col(hov ? 0x1B2130 : 0x131722));
+                rstroke(pill, 8, on ? acc(pal::cpu, 0.6f, 0.2f) : col(pal::border));
+                text(pill.x + pw * 0.5f, pill.y + 5, F_BODY, col(on ? pal::text : pal::faint), kPaneName[p], 1);
+                if (clicked(pill)) pushCmd(C_TOGGLE_PANE, p);
+                px += pw + 8;
+            }
+            y += 38;
+            R reset{x0 + w - 130, y, 130, 30};
+            if (button(reset, L"Reset layout")) pushCmd(C_RESET_LAYOUT);
+            text(x0, y - 1, F_SMALL, col(pal::dim), L"Drag a pane by its heading to move it, or onto another to swap them.");
+            text(x0, y + 15, F_SMALL, col(pal::dim), L"Drag the gap between two panes to resize them.");
+            y += 44;
+        }
+
+        section(L"THIS PC");
+        {
+            float bx = x0;
+            if (!isElevated()) {
+                if (button({bx, y, 220, 32}, L"Restart as administrator")) post(new UiReq{REQ_ELEVATE});
+                bx += 230;
+            }
+            if (button({bx, y, 170, 32}, L"Open settings folder")) post(new UiReq{REQ_OPEN_FOLDER});
+            y += 40;
+            text(x0, y, F_SMALL, col(pal::dim),
+                 isElevated() ? L"Running as administrator: files, per-program network traffic and drive health are shown for this PC."
+                              : L"As administrator, this PC also shows files, per-program network traffic and drive health.");
+        }
+
+        text(x0, box.b() - 38, F_SMALL, col(pal::faint), fmt(L"Farsight %s", kVersion));
+        R done{box.r() - 28 - 110, box.b() - 24 - 36, 110, 36};
+        if (button(done, L"Done", 1) || enter || esc) g_modal.kind = M_NONE;
+        return;
+    }
+
     R box{(G.W - 580) * 0.5f, std::max(20.f, (G.H - 452) * 0.5f - 20), 580, 452};
     rfill(box, 14, col(0x0F131B));
     rstroke(box, 14, col(0x2A3550));
@@ -1258,21 +2173,35 @@ static void modal(double now) {
 }
 
 // ------------------------------------------------------------- sidebar ----
-constexpr float SBW = 252;
+// The machine list: a card per machine, and the way to add another.
+static void machinesPane(const R& r, double now, float dt) {
+    rfill(r, 12, col(pal::side));
+    rstroke(r, 12, col(pal::border));
+    text(r.x + 16, r.y + 14, F_TITLE, acc(pal::cpu, 1.f, 0.3f), L"F A R S I G H T");
+    if (r.w >= 230) text(r.r() - 16, r.y + 14, F_SMALL, col(pal::faint), fmt(L"%zu machines", g_hosts.size()), 2);
+    grip(P_MACHINES, {r.x, r.y, r.w, 40});
 
-static void sidebar(double now, float dt) {
-    fill({0, 0, SBW, G.H}, col(pal::side));
-    fill({SBW - 1, 0, 1, G.H}, col(pal::border));
-    text(18, 18, F_TITLE, acc(pal::cpu, 1.f, 0.3f), L"F A R S I G H T");
-    text(SBW - 18, 18, F_SMALL, col(pal::faint), fmt(L"%zu machines", g_hosts.size()), 2);
-
-    float y = 52;
+    // The cards scroll when there are more than fit.
+    const R list{r.x, r.y + 44, r.w, std::max(0.f, r.h - 44 - 52)};
+    const float cardH = 106, pitch = cardH + 8;
+    const float maxScroll = std::max(0.f, g_hosts.size() * pitch - 8 - list.h);
+    float& scroll = g_scroll[P_MACHINES];
+    float& target = g_scrollTarget[P_MACHINES];
+    if (g_pass == 1) {
+        if (hover(list) && in.wheel != 0) target -= in.wheel / 120.f * pitch;
+        target = std::clamp(target, 0.f, maxScroll);
+        scroll += (target - scroll) * (1.f - expf(-dt * 22.f));
+        if (fabsf(target - scroll) < 0.3f) scroll = target;
+    }
+    clipPush(list);
+    float y = list.y - scroll;
     for (auto& hp : g_hosts) {
         Host& h = *hp;
-        R card{10, y, SBW - 20, 106};
-        if (card.b() > G.H - 56) break;
+        R card{r.x + 10, y, r.w - 20, cardH};
+        y += pitch;
+        if (card.b() < list.y || card.y > list.b()) continue;
         bool sel = h.id == g_sel;
-        bool over = hover(card);
+        bool over = hover(card) && hover(list);
         rfill(card, 10, col(sel ? pal::cardSel : over ? pal::cardHover : pal::card));
         if (sel) {
             rstroke(card, 10, col(0x2A3550));
@@ -1301,6 +2230,20 @@ static void sidebar(double now, float dt) {
         text(card.x + 32, card.y + 29, F_SMALL, col(h.state == HostState::Offline ? pal::bad : pal::dim, 0.9f),
              fit(F_SMALL, line2, card.w - 44));
         clipPop();
+        // How this machine is reached, and a mark while it has a hardware finding worth a look (see the health view).
+        float markX = card.r() - 14;
+        const Transport via = h.active.load();
+        if (!h.local && via != Transport::Auto && h.haveHello) {
+            const wchar_t* tag = via == Transport::WinRm ? L"WinRM" : L"SSH";
+            const float tw = textW(F_SMALL, tag);
+            R pill{markX - tw - 10, card.y + 29, tw + 10, 16};
+            rfill(pill, 4, col(pal::side));
+            rstroke(pill, 4, col(pal::border));
+            text(pill.x + 5, pill.y - 1, F_SMALL, col(h.state == HostState::Online ? pal::dim : pal::faint), tag);
+            markX = pill.x - 6;
+        }
+        if (h.healthWorst >= proto::HL_WARN && h.state == HostState::Online)
+            rfill({markX - 7, card.y + 34, 7, 7}, 3.5f, acc(h.healthWorst >= proto::HL_BAD ? pal::bad : pal::warn, 1.f, 0.3f));
 
         float memNow = s.f.memTotal ? float(double(s.f.memTotal - s.f.memAvail) / double(s.f.memTotal) * 100.0) : 0.f;
         const struct { const wchar_t* label; float v, shown; uint32_t color; bool present; } meters[3] = {
@@ -1325,7 +2268,7 @@ static void sidebar(double now, float dt) {
 
         // Under the mouse, the sparkline gives way to a menu button and, for
         // remote machines, a remove button.
-        bool menu = clicked(card, 1);
+        bool menu = hover(list) && clicked(card, 1);
         if (over) {
             auto icon = [&](const R& b, const wchar_t* glyph, bool danger) {
                 bool hv = hover(b);
@@ -1342,24 +2285,27 @@ static void sidebar(double now, float dt) {
             g_sel = h.id;
             post(new UiReq{REQ_HOST_MENU, h.id, 0, {}, h.name, h.local, h.pref.load(), h.computer()});
         }
-        if (clicked(card)) g_sel = h.id;
-        y += card.h + 8;
+        if (hover(list) && clicked(card)) {
+            g_sel = h.id;
+            resetScroll();
+        }
+    }
+    clipPop();
+    if (maxScroll > 0) {
+        const float th = std::max(24.f, list.h * list.h / (list.h + maxScroll));
+        rfill({r.r() - 6, list.y + (list.h - th) * (scroll / maxScroll), 3, th}, 1.5f, col(0xFFFFFF, 0.06f));
     }
 
-    R add{10, G.H - 46, SBW - 20, 34};
+    R add{r.x + 10, r.b() - 44, r.w - 20, 34};
     rfill(add, 9, col(hover(add) ? 0x161B28 : pal::card));
     rstroke(add, 9, col(pal::border));
     text(add.x + add.w * 0.5f, add.y + 8, F_BODY, col(hover(add) ? pal::text : pal::dim), L"+  Add machine", 1);
     if (clicked(add)) openAdd();
-
-    if (g_showStats)
-        text(18, G.H - 66, F_SMALL, col(pal::faint), fmt(L"%.2f ms \x00B7 %.0f fps \x00B7 %s", g_frameMs, g_fps,
-                                                         G.hdr ? L"HDR" : L"SDR"));
 }
 
 // -------------------------------------------------------------- header ----
 static void header(Host& h, double now) {
-    float x0 = SBW + 22;
+    float x0 = 22;
     bool roomy = G.W >= 1200;
     std::wstring sub;
     if (h.haveHello) {
@@ -1370,6 +2316,17 @@ static void header(Host& h, double now) {
         if (!h.local && via != Transport::Auto) sub += via == Transport::WinRm ? L"  \x00B7  via WinRM" : L"  \x00B7  via SSH";
     }
     float xr = G.W - 18;
+    {
+        const std::wstring s = L"Settings";
+        float w = textW(F_SMALL, s) + 22;
+        R chip{xr - w, 12, w, 24};
+        const bool hov = hover(chip);
+        rfill(chip, 7, col(hov ? 0x161B28 : pal::panel));
+        rstroke(chip, 7, col(hov ? 0x33405C : pal::border));
+        text(chip.x + w * 0.5f, chip.y + 4, F_SMALL, col(hov ? pal::text : pal::dim), s, 1);
+        if (clicked(chip)) g_modal.kind = M_SETTINGS;
+        xr = chip.x - 10;
+    }
     // HDR chip
     {
         static const wchar_t* levels[] = {L"off", L"subtle", L"vivid", L"max"};
@@ -1395,6 +2352,10 @@ static void header(Host& h, double now) {
 
     text(x0, 12, F_HEAD, col(pal::text), fit(F_HEAD, h.name.empty() ? h.target : h.name, std::max(40.f, xr - x0)));
     float full = G.W - x0 - 18;
+    if (g_showStats) {
+        const std::wstring s = fmt(L"%.2f ms  \x00B7  %.0f fps  \x00B7  %s", g_frameMs, g_fps, G.hdr ? L"HDR" : L"SDR");
+        full -= text(G.W - 18, 41, F_SMALL, col(pal::faint), s, 2) + 16;
+    }
     if (h.state != HostState::Online) {
         float sw = text(x0, 41, F_SMALL, acc(stateColor(h, now), 1.f, 0.2f), fit(F_SMALL, h.status, full));
         if (!sub.empty()) text(x0 + sw + 14, 41, F_SMALL, col(pal::faint), fit(F_SMALL, sub, full - sw - 14));
@@ -1404,26 +2365,364 @@ static void header(Host& h, double now) {
 }
 
 // ------------------------------------------------------ process table ----
-static void processTable(Host& h, const R& r, float dt) {
+// A folder path cut down to fit: the drive and the deepest folders survive,
+// the middle goes. "C:\Users\sam\AppData\Local\Temp" -> "C:\...\Local\Temp".
+static const std::wstring& fitPath(int font, const std::wstring& s, float maxW) {
+    if (textW(font, s) <= maxW) return s;
+    static std::unordered_map<std::wstring, std::wstring> cache;
+    if (cache.size() > 2000) cache.clear();
+    std::wstring key;
+    key.push_back(static_cast<wchar_t>(font + 1));
+    key.push_back(static_cast<wchar_t>(std::clamp(static_cast<int>(maxW), 1, 60000)));
+    key += s;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    const wchar_t sep = 92;   // backslash
+    size_t first = s.find(sep);
+    std::wstring head = first == std::wstring::npos ? L"" : s.substr(0, first + 1) + L"\x2026";
+    std::wstring out;
+    // Longest tail, starting at a folder boundary, that still fits.
+    for (size_t cut = first == std::wstring::npos ? 0 : first + 1; cut < s.size();) {
+        size_t next = s.find(sep, cut);
+        if (next == std::wstring::npos) break;
+        std::wstring cand = head + s.substr(next);
+        if (textW(font, cand) <= maxW) { out = cand; break; }
+        cut = next + 1;
+    }
+    if (out.empty()) out = fit(font, s, maxW);
+    return cache.emplace(std::move(key), std::move(out)).first->second;
+}
+
+// The list's own scrolling, shared by both views. Returns the first visible row.
+static size_t tableScroll(int pane, const R& body, size_t count, float rowH, float dt) {
+    float maxScroll = std::max(0.f, count * rowH - body.h);
+    float& scroll = g_scroll[pane];
+    float& target = g_scrollTarget[pane];
+    if (g_pass == 1) {
+        if (hover(body) && in.wheel != 0) target -= in.wheel / 120.f * rowH * 3;
+        target = std::clamp(target, 0.f, maxScroll);
+        scroll += (target - scroll) * (1.f - expf(-dt * 22.f));
+        if (fabsf(target - scroll) < 0.3f) scroll = target;
+    }
+    return static_cast<size_t>(scroll / rowH);
+}
+static void tableScrollbar(int pane, const R& r, const R& body, size_t count, float rowH) {
+    float maxScroll = std::max(0.f, count * rowH - body.h);
+    if (maxScroll <= 0) return;
+    float th = std::max(24.f, body.h * body.h / (count * rowH));
+    float ty = body.y + (body.h - th) * (g_scroll[pane] / maxScroll);
+    rfill({r.r() - 7, ty, 3, th}, 1.5f, col(0xFFFFFF, 0.06f));
+}
+
+// Tint behind a transfer rate: nothing below ~16 KB/s, full at ~160 MB/s.
+static float rateHeat(float bps) { return bps < 16384.f ? 0.f : std::min(1.f, 0.12f + log10f(bps / 16384.f) / 4.f); }
+
+// ---- files view: what the disks are reading and writing, by file ----
+static void filesView(Host& h, const R& r, float hy, float dt) {
+    if (h.ioTrace != 0) {
+        // Windows only hands this out to an administrator.
+        if (!h.haveHello) return;
+        float cx = r.x + r.w * 0.5f, y = r.y + std::min(150.f, r.h * 0.3f);
+        float wrap = r.w - 56;
+        auto line = [&](int font, uint32_t color, const std::wstring& s) {
+            text(cx, y, font, col(color), fit(font, s, wrap), 1);
+            y += font == F_MED ? 30.f : 20.f;
+        };
+        if (h.ioTrace == 1) {
+            line(F_MED, pal::text, L"Needs administrator rights");
+            if (h.local) {
+                line(F_SMALL, pal::dim, L"Windows shows which files are in use, and each program's");
+                line(F_SMALL, pal::dim, L"network traffic, only to a program running as administrator.");
+                y += 12;
+                if (button({cx - 110, y, 220, 34}, L"Restart as administrator", 1)) post(new UiReq{REQ_ELEVATE});
+            } else {
+                line(F_SMALL, pal::dim, L"Windows shows which files are in use, and each program's");
+                line(F_SMALL, pal::dim, L"network traffic, only to an administrator. The account Farsight");
+                line(F_SMALL, pal::dim, L"signs in with on " + h.name + L" is a standard user.");
+            }
+        } else {
+            line(F_MED, pal::text, L"Not available here");
+            line(F_SMALL, pal::dim, L"Windows would not start the event trace this view relies on.");
+        }
+        return;
+    }
+
+    // In a narrow pane the process column goes first, then read and write share one column.
+    const bool merged = r.w < 330;
+    const float readW = merged ? 0.f : 82.f, writeW = merged ? 78.f : 82.f;
+    const float procW = r.w < 440 ? 0.f : std::clamp(r.w * 0.24f, 96.f, 170.f);
+    const float fileW = r.w - 24 - readW - writeW - procW - 8;
+    const float x0 = r.x + 12, xProc = x0 + fileW, xRead = xProc + procW, xWrite = xRead + readW, xEnd = xWrite + writeW;
+    text(x0 + 6, hy + 3, F_SMALL, col(pal::faint), L"File");
+    if (procW > 0) text(xProc + 6, hy + 3, F_SMALL, col(pal::faint), L"Process");
+    if (!merged) text(xWrite - 8, hy + 3, F_SMALL, col(pal::faint), L"Read", 2);
+    text(xEnd - 8, hy + 3, F_SMALL, col(pal::faint), merged ? L"Rate" : L"Write", 2);
+    fill({r.x + 12, hy + 23, r.w - 24, 1}, col(pal::border));
+
+    const float rowH = 23;
+    R body{r.x + 6, hy + 26, r.w - 12, r.b() - (hy + 26) - 8};
+    size_t first = tableScroll(P_FILES, body, h.files.size(), rowH, dt);
+    if (h.files.empty()) {
+        text(r.x + r.w * 0.5f, body.y + 40, F_SMALL, col(pal::faint), L"No disk activity right now", 1);
+        return;
+    }
+    // The rows are painted in the static layer; the per-frame pass only has
+    // the hovered row's path to show.
+    if (g_pass == 1 && !hover(body)) return;
+
+    clipPush(body);
+    for (size_t k = first; k < h.files.size(); k++) {
+        float y = body.y + k * rowH - g_scroll[P_FILES];
+        if (y > body.b()) break;
+        const FileRow& f = h.files[k];
+        R row{body.x, y, body.w, rowH};
+        bool hov = hover(row) && hover(body);
+        bool live = f.read + f.write > 0;   // a row lingers, dimmed, for a few seconds after its last transfer
+        if (hov) rfill({row.x, row.y + 1, row.w, row.h - 2}, 5, col(0x171C28));
+        float fr = rateHeat(f.read), fw = rateHeat(f.write);
+        if (merged) {   // one figure, in the colour of whichever direction is doing more
+            const bool wr = f.write >= f.read;
+            const float fm = rateHeat(f.read + f.write);
+            if (fm > 0) rfill({xWrite + 3, y + 3, writeW - 6, rowH - 6}, 4, acc(wr ? pal::diskW : pal::diskR, 0.025f + 0.20f * fm, fm * 0.4f));
+        } else {
+            if (fr > 0) rfill({xRead + 3, y + 3, readW - 6, rowH - 6}, 4, acc(pal::diskR, 0.025f + 0.20f * fr, fr * 0.4f));
+            if (fw > 0) rfill({xWrite + 3, y + 3, writeW - 6, rowH - 6}, 4, acc(pal::diskW, 0.025f + 0.20f * fw, fw * 0.4f));
+        }
+
+        float avail = fileW - 14;
+        const std::wstring& name = fit(F_BODY, f.file, avail);
+        float used = text(x0 + 6, y + 3, F_BODY, col(pal::text, live ? (hov ? 1.f : 0.92f) : 0.45f), name);
+        if (avail - used > 70 && !f.dir.empty())
+            text(x0 + 6 + used + 10, y + 5, F_SMALL, col(pal::faint, live ? 1.f : 0.6f), fitPath(F_SMALL, f.dir, avail - used - 10));
+        if (procW > 0)
+            text(xProc + 6, y + 3, F_BODY, col(pal::dim, live ? 1.f : 0.5f),
+                 fit(F_BODY, f.proc.empty() ? fmt(L"PID %u", f.pid) : f.proc, procW - 12));
+        if (merged) {
+            if (f.read + f.write >= 1) text(xEnd - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(f.read + f.write), 2);
+        } else {
+            if (f.read >= 1) text(xWrite - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(f.read), 2);
+            if (f.write >= 1) text(xEnd - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(f.write), 2);
+        }
+
+        if (hov && g_pass == 1) {
+            // The whole path, which the row rarely has room for, and whatever the pane is too narrow to show.
+            std::vector<TipLine> lines = {{pal::text, fitPath(F_SMALL, f.path, G.W - 60)}};
+            if (procW == 0 || merged) {
+                std::wstring more = f.proc.empty() ? fmt(L"PID %u", f.pid) : f.proc;
+                if (f.read >= 1) more += L"   \x00B7   read " + rateStr(f.read);
+                if (f.write >= 1) more += L"   \x00B7   write " + rateStr(f.write);
+                lines.push_back({pal::dim, more});
+            }
+            const bool below = y + rowH + 2 + 8 + 16.f * lines.size() < G.H - 8;
+            floatTip(in.mx, below ? y + rowH + 2 : y - 2, lines, !below);
+        }
+    }
+    clipPop();
+    tableScrollbar(P_FILES, r, body, h.files.size(), rowH);
+}
+
+// ---- health view: the things that should be boring ----
+// One line per check, grouped by the part of the machine it is about. The
+// machine words them itself (proto::Health); anything that is not fine is
+// coloured and explained underneath.
+static uint32_t healthColor(int level) {
+    return level >= proto::HL_BAD ? pal::bad : level >= proto::HL_NOTE ? pal::warn : pal::ok;
+}
+
+static std::vector<std::wstring> wrapText(int font, const std::wstring& s, float maxW) {
+    std::vector<std::wstring> lines;
+    std::wstring cur;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = s.find(L' ', i);
+        if (j == std::wstring::npos) j = s.size();
+        std::wstring word = s.substr(i, j - i);
+        std::wstring trial = cur.empty() ? word : cur + L" " + word;
+        if (!cur.empty() && textW(font, trial) > maxW) {
+            lines.push_back(cur);
+            cur = word;
+        } else {
+            cur = trial;
+        }
+        i = j + 1;
+    }
+    if (!cur.empty()) lines.push_back(cur);
+    return lines;
+}
+
+static void healthView(Host& h, const R& r, float hy, float dt) {
+    if (h.health.empty()) {
+        if (h.haveHello) text(r.x + r.w * 0.5f, hy + 60, F_SMALL, col(pal::faint), L"Checking\x2026", 1);
+        return;
+    }
+    // Laid out once per update into lines of equal height, so it scrolls like the other views.
+    struct Line { int kind; int level; std::wstring a, b; };   // 0 heading, 1 check, 2 more of its value, 3 explanation, 4 gap
+    static std::vector<Line> lines;
+    static uint64_t builtSeq = 0;
+    static int builtHost = -1;
+    static float builtW = 0;
+    const float x0 = r.x + 18, labelW = std::clamp(r.w * 0.30f, 112.f, 176.f);
+    const float valueX = x0 + 18 + labelW, valueW = r.r() - 22 - valueX;
+    if (builtSeq != h.healthSeq || builtHost != h.id || builtW != r.w) {
+        builtSeq = h.healthSeq; builtHost = h.id; builtW = r.w;
+        lines.clear();
+        static const wchar_t* titles[proto::HG_COUNT] = {L"SYSTEM", L"PROCESSOR", L"MEMORY", L"GPU", L"STORAGE", L"NETWORK"};
+        int group = -1, index = -1;
+        for (auto& it : h.health) {
+            const bool perCard = it.group == proto::HG_GPU && h.gpus.size() > 1;
+            if (it.group != group || (perCard && it.index != index)) {
+                if (!lines.empty()) lines.push_back({4, 0, {}, {}});
+                std::wstring title = titles[it.group];
+                if (it.group == proto::HG_GPU && it.index < h.gpus.size())
+                    title = (perCard ? fmt(L"GPU %d", it.index) : std::wstring(L"GPU")) + L"  \x00B7  " + shortGpu(h.gpus[it.index].name);
+                lines.push_back({0, 0, title, {}});
+                group = it.group;
+                index = it.index;
+            }
+            std::vector<std::wstring> value = wrapText(F_BODY, it.value, valueW);
+            lines.push_back({1, it.level, it.label, value.empty() ? std::wstring() : value[0]});
+            for (size_t k = 1; k < value.size(); k++) lines.push_back({2, it.level, {}, value[k]});
+            for (auto& n : wrapText(F_SMALL, it.note, valueW)) lines.push_back({3, it.level, {}, n});
+        }
+    }
+
+    const float rowH = 22;
+    R body{r.x + 6, hy + 4, r.w - 12, r.b() - (hy + 4) - 8};
+    size_t first = tableScroll(P_HEALTH, body, lines.size(), rowH, dt);
+    if (g_pass == 1) return;   // all of it sits in the static layer
+
+    clipPush(body);
+    for (size_t k = first; k < lines.size(); k++) {
+        float y = body.y + k * rowH - g_scroll[P_HEALTH];
+        if (y > body.b()) break;
+        const Line& l = lines[k];
+        if (l.kind == 0) {
+            text(x0, y + 4, F_SMALL, col(pal::faint), l.a);
+            float tw = textW(F_SMALL, l.a);
+            fill({x0 + tw + 10, y + 12, r.r() - 22 - (x0 + tw + 10), 1}, col(pal::border));
+        } else if (l.kind == 1) {
+            const uint32_t c = healthColor(l.level);
+            if (l.level) rfill({x0 + 1, y + 7, 8, 8}, 4, acc(c, 1.f, 0.3f));
+            else rfill({x0 + 2.5f, y + 8.5f, 5, 5}, 2.5f, acc(c, 0.55f));
+            text(x0 + 18, y + 2, F_BODY, col(pal::dim), fit(F_BODY, l.a, labelW - 8));
+            text(valueX, y + 2, F_BODY, l.level ? acc(c, 1.f, 0.15f) : col(pal::text, 0.92f), l.b);
+        } else if (l.kind == 2) {
+            text(valueX, y + 2, F_BODY, l.level ? acc(healthColor(l.level), 1.f, 0.15f) : col(pal::text, 0.92f), l.b);
+        } else if (l.kind == 3) {
+            text(valueX, y + 2, F_SMALL, col(pal::dim, 0.9f), l.b);
+        }
+    }
+    clipPop();
+    tableScrollbar(P_HEALTH, r, body, lines.size(), rowH);
+}
+
+// An amber chip in a panel's graph corner while something about that part of
+// the machine is not fine. Clicking it opens the health view. Returns the
+// space it took, so a legend can flow around it.
+static R healthChip(Host& h, const R& g, int group, int index = -1, float maxFrac = 0.9f, float dy = 0) {
+    const Host::HealthRow* worst = nullptr;
+    int n = 0;
+    const int least = g_chipLevel == 2 ? proto::HL_NOTE : g_chipLevel == 1 ? proto::HL_WARN : 99;
+    for (auto& row : h.health) {
+        if (row.group != group || row.level < least || (index >= 0 && row.index != index)) continue;
+        if (!worst || row.level > worst->level) worst = &row;
+        n++;
+    }
+    if (!worst || g.w < 120) return {};
+    Dyn dyn;
+    std::wstring label = worst->label + L": " + worst->value;
+    const std::wstring more = n > 1 ? fmt(L"  +%d", n - 1) : std::wstring();
+    const float room = g.w * maxFrac - 26 - textW(F_SMALL, more);
+    std::wstring shown = fit(F_SMALL, label, room) + more;
+    const float w = textW(F_SMALL, shown) + 26;
+    R chip{g.r() - 4 - w, g.y + 3 + dy, w, 19};
+    const uint32_t c = healthColor(worst->level);
+    const bool strong = worst->level >= proto::HL_WARN, hov = hover(chip);
+    rfill(chip, 6, col(pal::panel, 0.9f));
+    rfill(chip, 6, acc(c, hov ? 0.32f : strong ? 0.20f : 0.10f, 0.1f));
+    rstroke(chip, 6, acc(c, strong ? 0.85f : 0.5f, 0.2f));
+    rfill({chip.x + 7, chip.y + 6, 7, 7}, 3.5f, acc(c, 1.f, 0.3f));
+    text(chip.x + 19, chip.y + 1, F_SMALL, col(pal::text, 0.95f), shown);
+    if (clicked(chip)) pushCmd(C_SHOW_HEALTH);
+    return chip;
+}
+
+static void procsView(Host& h, const R& r, float hy, float dt);
+
+// Processes, Files and Health. Each can have a pane to itself, or several can
+// share one, in which case their titles are the tabs.
+static void listPane(Node& n, Host& h, float dt) {
+    const R& r = n.r;
     rfill(r, 12, col(pal::panel));
     rstroke(r, 12, col(pal::border));
-    float tw = text(r.x + 16, r.y + 12, F_TITLE, acc(pal::cpu, 1.f, 0.25f), L"PROCESSES");
-    text(r.x + 16 + tw + 10, r.y + 12, F_SMALL, col(pal::dim),
-         fmt(L"%zu processes  \x00B7  %u threads  \x00B7  %u handles", h.procs.size(), h.nthreads, h.nhandles));
+    static const wchar_t* titles[3] = {L"PROCESSES", L"FILES", L"HEALTH"};
+    const int cur = n.panes[n.active];
+    const bool tabs = n.panes.size() > 1;
 
-    struct Col { const wchar_t* name; float w; };
-    bool showIo = r.w >= 440;
-    const Col cols[6] = {{L"Name", 0}, {L"PID", 54}, {L"CPU", 52}, {L"Memory", 74}, {L"GPU", 48}, {L"I/O", showIo ? 80.f : 0.f}};
-    float fixed = 0;
-    for (int i = 1; i < 6; i++) fixed += cols[i].w;
-    float nameW = r.w - 24 - fixed - 8;
-    float cx[7];
-    cx[0] = r.x + 12;
-    cx[1] = cx[0] + nameW;
-    for (int i = 1; i < 6; i++) cx[i + 1] = cx[i] + cols[i].w;
+    clipPush({r.x, r.y, r.w - 8, 38});
+    float tx = r.x + 16;
+    for (int i = 0; i < static_cast<int>(n.panes.size()); i++) {
+        const int pane = n.panes[i];
+        const wchar_t* title = titles[pane - P_PROCS];
+        float w = textW(F_TITLE, title);
+        // Health carries a count while anything on this machine is not fine.
+        const bool badge = pane == P_HEALTH && h.healthFlags > 0;
+        const std::wstring count = badge ? std::to_wstring(h.healthFlags) : std::wstring();
+        const float bw = badge ? textW(F_SMALL, count) + 12 : 0;
+        R hit{tx - 8, r.y + 6, w + 16 + (badge ? bw + 5 : 0), 28};
+        bool on = n.active == i;
+        if (tabs) grip(pane, hit, false, false);   // a tab can be dragged out into a pane of its own
+        text(tx, r.y + 12, F_TITLE, on ? acc(pal::cpu, 1.f, 0.25f) : col(hover(hit) ? pal::text : pal::faint), title);
+        if (on && tabs) fill({tx, r.y + 31, w, 2}, acc(pal::cpu, 0.85f, 0.25f));
+        if (!on && clicked(hit)) {
+            n.active = i;
+            g_layoutRev++;
+        }
+        if (badge) {
+            const uint32_t c = h.healthWorst >= proto::HL_BAD ? pal::bad : pal::warn;
+            R b{tx + w + 5, r.y + 12, bw, 17};
+            rfill(b, 8.5f, acc(c, 0.22f, 0.1f));
+            rstroke(b, 8.5f, acc(c, 0.8f, 0.2f));
+            text(b.x + b.w * 0.5f, b.y, F_SMALL, col(pal::text), count, 1);
+            tx += bw + 5;
+        }
+        tx += w + 20;
+    }
+    std::wstring stats = cur == P_PROCS
+                             ? fmt(L"%zu processes  \x00B7  %u threads  \x00B7  %u handles", h.procs.size(), h.nthreads, h.nhandles)
+                             : cur == P_FILES ? std::wstring(L"what the disks are reading and writing")
+                                              : std::wstring(L"links, error counters, drives, settings");
+    text(tx - 6, r.y + 12, F_SMALL, col(pal::dim), fit(F_SMALL, stats, r.r() - 16 - (tx - 6)));
+    clipPop();
+    grip(cur, {r.x, r.y, r.w, 36}, tabs);   // the rest of the heading moves the pane, tabs and all
 
     float hy = r.y + 38;
-    for (int i = 0; i < 6; i++) {
+    if (r.h < 80) return;
+    if (cur == P_FILES) filesView(h, r, hy, dt);
+    else if (cur == P_HEALTH) healthView(h, r, hy, dt);
+    else procsView(h, r, hy, dt);
+}
+
+static void procsView(Host& h, const R& r, float hy, float dt) {
+    // Columns give way as the pane narrows, least useful first.
+    struct Col { const wchar_t* name; float w; };
+    const bool showNet = h.ioTrace == 0;   // per-process traffic comes from the same trace as the files view
+    const Col cols[7] = {{L"Name", 0},
+                         {L"PID", r.w >= (showNet ? 520.f : 450.f) ? 54.f : 0.f},
+                         {L"CPU", 52},
+                         {L"Memory", r.w >= 250 ? 74.f : 0.f},
+                         {L"GPU", r.w >= 330 ? 48.f : 0.f},
+                         {L"I/O", r.w >= 440 ? 76.f : 0.f},
+                         {L"Net", showNet && r.w >= 390 ? 76.f : 0.f}};
+    float fixed = 0;
+    for (int i = 1; i < 7; i++) fixed += cols[i].w;
+    float nameW = r.w - 24 - fixed - 8;
+    float cx[8];
+    cx[0] = r.x + 12;
+    cx[1] = cx[0] + nameW;
+    for (int i = 1; i < 7; i++) cx[i + 1] = cx[i] + cols[i].w;
+
+    for (int i = 0; i < 7; i++) {
         if (i && cols[i].w == 0) continue;
         R hc{cx[i], hy, i == 0 ? nameW : cols[i].w, 22};
         bool act = g_sortCol == i;
@@ -1455,6 +2754,7 @@ static void processTable(Host& h, const R& r, float dt) {
                 case 3: if (x.mem != y.mem) return x.mem < y.mem; break;
                 case 4: if (x.gpu != y.gpu) return x.gpu < y.gpu; break;
                 case 5: if (x.io != y.io) return x.io < y.io; break;
+                case 6: if (x.net != y.net) return x.net < y.net; break;
             }
             return c == 1 ? x.pid < y.pid : p[a].pid < p[b].pid;
         });
@@ -1462,22 +2762,15 @@ static void processTable(Host& h, const R& r, float dt) {
 
     const float rowH = 23;
     R body{r.x + 6, hy + 26, r.w - 12, r.b() - (hy + 26) - 8};
-    float maxScroll = std::max(0.f, g_order.order.size() * rowH - body.h);
-    if (g_pass == 1) {
-        if (hover(body) && in.wheel != 0) g_scrollTarget -= in.wheel / 120.f * rowH * 3;
-        g_scrollTarget = std::clamp(g_scrollTarget, 0.f, maxScroll);
-        g_scroll += (g_scrollTarget - g_scroll) * (1.f - expf(-dt * 22.f));
-        if (fabsf(g_scrollTarget - g_scroll) < 0.3f) g_scroll = g_scrollTarget;
-        // The table is painted in the static layer; this pass only needs to
-        // walk the rows when there is a click to hit-test.
-        if (in.clicks.empty()) return;
-    }
+    size_t first = tableScroll(P_PROCS, body, g_order.order.size(), rowH, dt);
+    // The table is painted in the static layer; the per-frame pass only needs
+    // to walk the rows when there is a click to hit-test.
+    if (g_pass == 1 && in.clicks.empty()) return;
 
     clipPush(body);
-    size_t first = static_cast<size_t>(g_scroll / rowH);
     double ram = h.ramTotal ? double(h.ramTotal) : 1.0;
     for (size_t k = first; k < g_order.order.size(); k++) {
-        float y = body.y + k * rowH - g_scroll;
+        float y = body.y + k * rowH - g_scroll[P_PROCS];
         if (y > body.b()) break;
         const ProcRow& p = h.procs[g_order.order[k]];
         R row{body.x, y, body.w, rowH};
@@ -1486,85 +2779,64 @@ static void processTable(Host& h, const R& r, float dt) {
 
         auto heat = [&](int ci, float f, uint32_t color) {
             f = std::clamp(f, 0.f, 1.f);
-            if (f < 0.004f) return;
+            if (f < 0.004f || cols[ci].w == 0) return;
             rfill({cx[ci] + 3, y + 3, cols[ci].w - 6, rowH - 6}, 4, acc(color, 0.025f + 0.20f * f, f * 0.4f));
         };
         heat(2, p.cpu / 50.f, pal::cpu);
         heat(3, float(p.mem / ram) * 4.f, pal::mem);
         heat(4, p.gpu / 60.f, pal::gpu);
+        heat(5, rateHeat(p.io), pal::diskR);
+        heat(6, rateHeat(p.net), pal::netRx);
 
         text(cx[0] + 6, y + 3, F_BODY, col(pal::text, hov ? 1.f : 0.92f), fit(F_BODY, p.name, nameW - 14));
-        text(cx[2] - 8, y + 3, F_BODY, col(pal::faint), fmt(L"%u", p.pid), 2);
+        if (cols[1].w > 0) text(cx[2] - 8, y + 3, F_BODY, col(pal::faint), fmt(L"%u", p.pid), 2);
         text(cx[3] - 8, y + 3, F_BODY, col(p.cpu >= 0.05f ? pal::text : pal::faint), fmt(L"%.1f", p.cpu), 2);
-        text(cx[4] - 8, y + 3, F_BODY, col(pal::text, 0.9f), bytesStr(double(p.mem)), 2);
-        text(cx[5] - 8, y + 3, F_BODY, col(p.gpu >= 0.05f ? pal::text : pal::faint), fmt(L"%.1f", p.gpu), 2);
-        if (showIo && p.io >= 1024.f) text(cx[6] - 8, y + 3, F_BODY, col(pal::dim), rateStr(p.io), 2);
+        if (cols[3].w > 0) text(cx[4] - 8, y + 3, F_BODY, col(pal::text, 0.9f), bytesStr(double(p.mem)), 2);
+        if (cols[4].w > 0) text(cx[5] - 8, y + 3, F_BODY, col(p.gpu >= 0.05f ? pal::text : pal::faint), fmt(L"%.1f", p.gpu), 2);
+        if (cols[5].w > 0 && p.io >= 1024.f) text(cx[6] - 8, y + 3, F_BODY, col(pal::text, 0.85f), rateStr(p.io), 2);
+        if (cols[6].w > 0 && p.net >= 1024.f) text(cx[7] - 8, y + 3, F_BODY, col(pal::text, 0.85f), rateStr(p.net), 2);
 
         if (hov && clicked(row, 1))
             post(new UiReq{REQ_PROC_MENU, h.id, p.pid, p.name, h.name, h.local});
     }
     clipPop();
-    if (maxScroll > 0) {
-        float th = std::max(24.f, body.h * body.h / (g_order.order.size() * rowH));
-        float ty = body.y + (body.h - th) * (g_scroll / maxScroll);
-        rfill({r.r() - 7, ty, 3, th}, 1.5f, col(0xFFFFFF, 0.06f));
-    }
+    tableScrollbar(P_PROCS, r, body, g_order.order.size(), rowH);
 }
 
-// ----------------------------------------------------------------- body ----
-static void body(Host& h, double now, float dt) {
-    R area{SBW + 12, 62, G.W - SBW - 24, G.H - 62 - 12};
-    if (area.w < 200 || area.h < 200) return;
-    const float gapPx = 10;
-    R graphs = area, table{};
-    if (area.w >= 1040) {
-        float tw = std::clamp(area.w * 0.36f, 450.f, 660.f);
-        table = {area.r() - tw, area.y, tw, area.h};
-        graphs.w = area.w - tw - gapPx;
-    } else {
-        float th = std::max(180.f, area.h * 0.36f);
-        table = {area.x, area.b() - th, area.w, th};
-        graphs.h = area.h - th - gapPx;
-    }
+// ---------------------------------------------------------------- panes ----
+// What every graph pane needs to draw the selected machine.
+struct PaneCtx {
+    Host& h;
+    const proto::Fast& f;   // the readout snapshot
+    double now, window, tR, tL;
+};
+static const wchar_t* kPaneTitle[P_COUNT] = {L"", L"CPU", L"LOGICAL PROCESSORS", L"MEMORY", L"GPU", L"DISK", L"NETWORK", L"", L"", L""};
 
-    if (!h.haveHello) {
-        rfill(graphs, 12, col(pal::panel));
-        rstroke(graphs, 12, col(pal::border));
-        text(graphs.x + graphs.w * 0.5f, graphs.y + graphs.h * 0.5f - 22, F_MED, col(pal::text),
-             h.state == HostState::Offline ? L"Can't reach " + h.target : L"Connecting to " + h.target, 1);
-        text(graphs.x + graphs.w * 0.5f, graphs.y + graphs.h * 0.5f + 6, F_SMALL,
-             col(h.state == HostState::Offline ? pal::bad : pal::dim), h.status, 1);
-        processTable(h, table, dt);
-        return;
-    }
+// A graph pane is picked up by the strip its title sits in.
+static void paneGrip(int pane, const R& r) { grip(pane, {r.x, r.y, r.w, std::min(52.f, r.h)}); }
 
-    Snap& s = snapOf(h, now, 0);
-    const proto::Fast& f = s.f;
-    double window = kWindows[g_windowIdx];
-    double tR = tRightOf(h, now);
-    double tL = tR - window;
+// The machine is not connected (yet): the pane keeps its place, and the
+// largest one says what is going on.
+static void waitingPane(const Host& h, int pane, const R& r, bool message) {
+    rfill(r, 12, col(pal::panel));
+    rstroke(r, 12, col(pal::border));
+    text(r.x + 16, r.y + 12, F_TITLE, col(pal::faint), fit(F_TITLE, kPaneTitle[pane], r.w - 32));
+    paneGrip(pane, r);
+    if (!message || r.h < 110) return;
+    const std::wstring what = h.state == HostState::Offline ? L"Can't reach " + h.target : L"Connecting to " + h.target;
+    text(r.x + r.w * 0.5f, r.y + r.h * 0.5f - 22, F_MED, col(pal::text), fit(F_MED, what, r.w - 32), 1);
+    text(r.x + r.w * 0.5f, r.y + r.h * 0.5f + 6, F_SMALL, col(h.state == HostState::Offline ? pal::bad : pal::dim),
+         fit(F_SMALL, h.status, r.w - 32), 1);
+}
 
-    const float weights[3] = {1.2f, 1.0f, 0.85f};
-    float avail = graphs.h - gapPx * 2, wsum = weights[0] + weights[1] + weights[2];
-    R rows[3];
-    float y = graphs.y;
-    for (int i = 0; i < 3; i++) {
-        rows[i] = {graphs.x, y, graphs.w, avail * weights[i] / wsum};
-        y += rows[i].h + gapPx;
-    }
-    auto split = [&](const R& row, int n, int i, const float* flex = nullptr) {
-        float total = 0;
-        for (int k = 0; k < n; k++) total += flex ? flex[k] : 1.f;
-        float w = row.w - gapPx * (n - 1), x = row.x;
-        for (int k = 0; k < i; k++) x += w * (flex ? flex[k] : 1.f) / total + gapPx;
-        return R{x, row.y, w * (flex ? flex[i] : 1.f) / total, row.h};
-    };
-
-    // ---- CPU ----
+static void cpuPane(const PaneCtx& c, const R& r) {
+    Host& h = c.h;
+    const proto::Fast& f = c.f;
+    const double window = c.window, tR = c.tR;
     {
-        const float flex[2] = {1.7f, 1.f};
-        R g = panel(split(rows[0], 2, 0, flex), L"CPU", pal::cpu, shortCpu(h.cpuName), fmt(L"%.0f%%", f.cpu),
+        R g = panel(r, L"CPU", pal::cpu, shortCpu(h.cpuName), fmt(L"%.0f%%", f.cpu),
                     fmt(L"kernel %.0f%%   \x00B7   %u processes   \x00B7   %u threads", f.cpuKernel, h.nproc, h.nthreads));
+        paneGrip(P_CPU, r);
         drawGrid(g, window, tR);
         GraphStyle k;
         k.color = pal::kernel; k.fillA = 0.07f; k.lineW = 1.f; k.glow = false; k.boost = 0.2f;
@@ -1572,55 +2844,182 @@ static void body(Host& h, double now, float dt) {
         c.color = pal::cpu;
         drawSeries(gkey(h, 1), h, h.cpu, g, 100, window, tR, c);
         drawSeries(gkey(h, 2), h, h.cpuKernel, g, 100, window, tR, k);
+        {   // whole-machine findings (hardware errors, a pending restart) share this panel with the processor's own
+            R sys = healthChip(h, g, proto::HG_SYSTEM);
+            healthChip(h, g, proto::HG_CPU, -1, 0.9f, sys.w > 0 ? 22.f : 0.f);
+        }
         uint64_t idx; float x;
         if (graphProbe(h, g, window, tR, idx, x))
             tooltip(g, x, {{pal::dim, fmt(L"%.1f s ago", tR - h.timeAt(idx))},
                            {pal::cpu, fmt(L"CPU %.1f%%", h.cpu.at(idx))},
                            {pal::kernel, fmt(L"Kernel %.1f%%", h.cpuKernel.at(idx))}});
-
-        float peak = 0;
-        for (float v : f.cores) peak = std::max(peak, v);
-        R hm = panel(split(rows[0], 2, 1, flex), L"LOGICAL PROCESSORS", pal::cpu, L"", L"",
-                     fmt(L"%u cores   \x00B7   %u threads   \x00B7   busiest %.0f%%", h.cores, h.logical, peak));
-        drawHeat(h, hm, window, tR);
-        if (hover(hm) && h.logical) {
-            uint32_t core = std::min(h.logical - 1, static_cast<uint32_t>((in.my - hm.y) / hm.h * h.logical));
-            uint64_t idx2; float x2;
-            if (graphProbe(h, hm, window, tR, idx2, x2) && h.coreHist.size() == CAP * h.logical)
-                tooltip(hm, x2, {{pal::dim, fmt(L"%.1f s ago", tR - h.timeAt(idx2))},
-                                 {pal::cpu, fmt(L"CPU %u   %.0f%%", core,
-                                               h.coreHist[(idx2 & (CAP - 1)) * h.logical + core] / 2.55f)}});
-        }
     }
+}
 
-    // ---- memory + GPUs ----
+// Every logical processor: a small graph each, or the heat map.
+static void coresPane(const PaneCtx& c, const R& r) {
+    Host& h = c.h;
+    float peak = 0;
+    for (float v : c.f.cores) peak = std::max(peak, v);
+    R hm = panel(r, L"LOGICAL PROCESSORS", pal::cpu, L"", L"",
+                 fmt(L"%u cores   \x00B7   %u threads   \x00B7   busiest %.0f%%", h.cores, h.logical, peak));
+    paneGrip(P_CORES, r);
+    if (g_coresView == 1) coreHeat(h, hm, c.window, c.tR);
+    else coreTiles(h, hm, c.window, c.tR, c.f.cores);
+}
+
+static void memoryPane(const PaneCtx& c, const R& r) {
+    Host& h = c.h;
+    const proto::Fast& f = c.f;
+    const double window = c.window, tR = c.tR, now = c.now;
     {
-        int ng = static_cast<int>(std::min<size_t>(h.gpus.size(), 3));
-        int n = 1 + ng;
         double used = double(f.memTotal - f.memAvail);
-        R g = panel(split(rows[1], n, 0), L"MEMORY", pal::mem,
+        R g = panel(r, L"MEMORY", pal::mem,
                     bytesStr(used) + L" / " + bytesStr(double(f.memTotal)),
                     f.memTotal ? fmt(L"%.0f%%", used / double(f.memTotal) * 100.0) : L"",
                     L"committed " + bytesStr(double(f.commitUsed)) + L" / " + bytesStr(double(f.commitLimit)) +
-                        L"   \x00B7   cached " + bytesStr(double(f.cached)));
+                        (h.memLists ? L"" : L"   \x00B7   cached " + bytesStr(double(f.cached))));
+        paneGrip(P_MEMORY, r);
+
+        // What the memory is doing, under the graph: a bar split into in use,
+        // modified, standby and free, their sizes, and the one thing that can
+        // be done about it. Standby is cache that Windows gives up on demand.
+        if (h.memLists && f.memTotal && g.h >= 120) {
+            Dyn dyn;
+            const double total = double(f.memTotal);
+            const double parts[4] = {
+                std::max(0.0, total - double(h.memModified) - double(h.memStandby) - double(h.memFree)),
+                double(h.memModified), double(h.memStandby), double(h.memFree)};
+            static const uint32_t colors[4] = {pal::mem, pal::warn, pal::standby, pal::faint};
+            static const wchar_t* names[4] = {L"In use", L"Modified", L"Standby", L"Free"};
+            static const wchar_t* notes[4] = {L"held by programs and Windows", L"waiting to be written to disk",
+                                              L"cache, given up the moment it is needed", L"holds nothing"};
+            std::wstring labels[4];
+            float cw[4] = {};
+            for (int i = 1; i < 4; i++) {
+                labels[i] = std::wstring(names[i]) + L" " + bytesStr(parts[i]);
+                cw[i] = 12 + textW(F_SMALL, labels[i]);
+            }
+
+            // The button, or for a while after it was used, what came of it.
+            const bool offer = h.canPurge || h.local;
+            const double age = now - h.purgeAt.load();
+            std::wstring status;
+            uint32_t statusColor = pal::dim;
+            if (age < 20.0) {
+                if (h.purgeFreed >= std::max<uint64_t>(h.purgeFrom / 4, 16ull << 20)) {
+                    status = L"Cleared " + bytesStr(double(h.purgeFreed));
+                    statusColor = pal::ok;
+                } else if (age < 8.0) {
+                    status = L"Clearing\x2026";
+                } else {
+                    status = L"No change";
+                    statusColor = pal::warn;
+                }
+            }
+            const std::wstring btnLabel = L"Clear standby";
+            const float slotW = !status.empty() ? textW(F_SMALL, status) : offer ? textW(F_BODY, btnLabel) + 22 : 0;
+
+            // Flow the three sizes, then the button at the right end of the last row if it fits there.
+            const float W = g.w - 4, gap = 12, rowH = 22;
+            float cx[4] = {}, x = 0;
+            int row[4] = {}, rows = 1;
+            for (int i = 1; i < 4; i++) {
+                if (x > 0 && x + cw[i] > W) { rows++; x = 0; }
+                cx[i] = x;
+                row[i] = rows - 1;
+                x += cw[i] + gap;
+            }
+            if (slotW > 0 && x + slotW > W) rows++;
+            const float stripH = 6 + 7 + rows * rowH;
+            R strip{g.x + 2, g.b() - stripH + 2, W, stripH - 2};
+            g.h -= stripH + 8;
+
+            R bar{strip.x, strip.y, strip.w, 6};
+            rfill(bar, 3, col(pal::track));
+            float bx = bar.x;
+            for (int i = 0; i < 4; i++) {
+                float w = static_cast<float>(bar.w * parts[i] / total);
+                if (i < 3 && w >= 1.5f)
+                    rfill({bx, bar.y, w - 1, bar.h}, 2, i == 0 ? acc(colors[i], 0.95f, 0.25f) : acc(colors[i], 0.85f, 0.1f));
+                bx += w;
+            }
+            const float y0 = bar.b() + 7;
+            for (int i = 1; i < 4; i++) {
+                float px = strip.x + cx[i], py = y0 + row[i] * rowH;
+                if (i == 3) rstroke({px + 0.5f, py + 7.5f, 6, 6}, 2, col(pal::faint));
+                else rfill({px, py + 7, 7, 7}, 2, acc(colors[i], 1.f, 0.2f));
+                text(px + 12, py + 2, F_SMALL, col(pal::dim), labels[i]);
+            }
+            R slot{strip.r() - slotW, y0 + (rows - 1) * rowH, slotW, 20};
+            if (!status.empty()) {
+                text(slot.r(), slot.y + 2, F_SMALL, statusColor == pal::dim ? col(pal::dim) : acc(statusColor, 1.f, 0.15f), status, 2);
+            } else if (offer && button(slot, btnLabel)) {
+                g_modal.kind = M_PURGE;
+                g_modal.purgeId = h.id;
+                g_modal.purgeName = h.name.empty() ? h.target : h.name;
+                g_modal.purgeBytes = double(h.memStandby);
+                g_modal.purgeCan = h.canPurge;
+            }
+            if (g_pass == 1 && hover(strip) && !hover(slot)) {
+                std::vector<TipLine> tip;
+                for (int i = 0; i < 4; i++)
+                    tip.push_back({colors[i], fmt(L"%s %s  (%.0f%%)   \x00B7   %s", names[i], bytesStr(parts[i]).c_str(),
+                                                  parts[i] / total * 100.0, notes[i])});
+                floatTip(in.mx, strip.y - 6, tip, true);
+            }
+        }
         drawGrid(g, window, tR);
+        // The standby cache sits on top of what is in use, in the colour it has in the bar below:
+        // the band between the two lines is memory that holds something but is there for the taking.
+        if (h.memLists) {
+            GraphStyle sb;
+            sb.color = pal::standby; sb.fillA = 0.09f; sb.lineW = 1.3f; sb.glow = false; sb.boost = 0.3f;
+            drawSeries(gkey(h, 8), h, h.memWithStandby, g, 100, window, tR, sb);
+        }
         GraphStyle m;
         m.color = pal::mem;
         drawSeries(gkey(h, 3), h, h.mem, g, 100, window, tR, m);
+        healthChip(h, g, proto::HG_MEMORY);
         uint64_t idx; float x;
-        if (graphProbe(h, g, window, tR, idx, x))
-            tooltip(g, x, {{pal::dim, fmt(L"%.1f s ago", tR - h.timeAt(idx))},
-                           {pal::mem, fmt(L"In use %.1f%%", h.mem.at(idx))}});
+        if (graphProbe(h, g, window, tR, idx, x)) {
+            std::vector<TipLine> tip = {{pal::dim, fmt(L"%.1f s ago", tR - h.timeAt(idx))},
+                                        {pal::mem, fmt(L"In use %.1f%%", h.mem.at(idx))}};
+            if (h.memLists) tip.push_back({pal::standby, fmt(L"Standby %.1f%%", std::max(0.f, h.memWithStandby.at(idx) - h.mem.at(idx)))});
+            tooltip(g, x, tip);
+        }
+    }
+}
 
+// Every graphics adapter shares the one pane: side by side while there is the
+// width for it, otherwise one above the other.
+static void gpuPane(const PaneCtx& c, const R& r) {
+    Host& h = c.h;
+    const proto::Fast& f = c.f;
+    const double window = c.window, tR = c.tR, tL = c.tL;
+    {
+        const int ng = static_cast<int>(std::min<size_t>(h.gpus.size(), 3));
+        if (!ng) {
+            rfill(r, 12, col(pal::panel));
+            rstroke(r, 12, col(pal::border));
+            text(r.x + 16, r.y + 12, F_TITLE, acc(pal::gpu, 1.f, 0.25f), L"GPU");
+            text(r.x + 16, r.y + 31, F_SMALL, col(pal::dim), fit(F_SMALL, L"no graphics adapter reported", r.w - 32));
+            paneGrip(P_GPU, r);
+            return;
+        }
+        const float pw = (r.w - GAP * (ng - 1)) / ng, ph = (r.h - GAP * (ng - 1)) / ng;
+        const bool stack = ng > 1 && pw < 190 && ph >= 110;
+        uint64_t idx; float x;
         for (int gi = 0; gi < ng; gi++) {
             const GpuDesc& gd = h.gpus[gi];
             proto::GpuSample gs;
             if (gi < static_cast<int>(f.gpus.size())) gs = f.gpus[gi];
             std::wstring stats = L"VRAM " + bytesStr(double(gs.dedicatedUsed)) + L" / " + bytesStr(double(gd.dedicatedTotal));
             if (gs.temp > 0) stats += fmt(L"   \x00B7   %.0f \x00B0" L"C", gs.temp);
-            R pr = split(rows[1], n, 1 + gi);
+            R pr = stack ? R{r.x, floorf(r.y + gi * (ph + GAP)), r.w, floorf(ph)} : R{floorf(r.x + gi * (pw + GAP)), r.y, floorf(pw), r.h};
             std::wstring big = fmt(L"%.0f%%", gs.util);
             R gg = panel(pr, ng > 1 ? fmt(L"GPU %d", gi) : L"GPU", pal::gpu, shortGpu(gd.name), big, stats);
+            paneGrip(P_GPU, pr);
 
             // One line per kind of work the GPU is doing. A kind is shown once
             // it has been busy at some point in the visible window; 3D always is.
@@ -1646,13 +3045,17 @@ static void body(Host& h, double now, float dt) {
             v.color = pal::vram; v.fillA = 0; v.lineW = 1.2f; v.glow = false; v.boost = 0.4f;
             drawSeries(gkey(h, 32 + gi), h, h.gpuMem[gi], gg, 100, window, tR, v);
 
-            // Legend in the graph's top-left corner, over the lines, wrapping if needed.
+            // Legend in the graph's top-left corner, over the lines, wrapping if
+            // needed, and leaving the top-right corner to a health chip if there is one.
+            const R flagged = healthChip(h, gg, proto::HG_GPU, gi, 0.62f);
             {
                 Dyn dyn;
                 float lx = gg.x + 4, ly = gg.y + 3;
                 auto chip = [&](uint32_t color, const std::wstring& label) {
                     float w = 22 + textW(F_SMALL, label);
-                    if (lx + w > gg.r() - 2 && lx > gg.x + 4) { lx = gg.x + 4; ly += 19; }
+                    float edge = flagged.w > 0 && ly < flagged.b() ? flagged.x - 2 : gg.r() - 2;
+                    if (lx + w > edge && lx > gg.x + 4) { lx = gg.x + 4; ly += 19; }
+                    else if (lx + w > edge) ly += 22;   // not even the first fits beside the chip: start below it
                     if (ly + 17 > gg.b()) return;
                     rfill({lx, ly, w, 17}, 5, col(pal::panel, 0.78f));
                     rfill({lx + 6, ly + 5, 7, 7}, 2, acc(color, 1.f, 0.3f));
@@ -1676,8 +3079,12 @@ static void body(Host& h, double now, float dt) {
             }
         }
     }
+}
 
-    // ---- disk + network ----
+static void diskPane(const PaneCtx& c, const R& r) {
+    Host& h = c.h;
+    const proto::Fast& f = c.f;
+    const double window = c.window, tR = c.tR, tL = c.tL;
     {
         float rd = 0, wr = 0, busiest = 0;
         int busyIdx = -1;
@@ -1691,8 +3098,9 @@ static void body(Host& h, double now, float dt) {
         std::wstring sub;
         for (size_t i = 0; i < h.vols.size() && i < 4; i++)
             sub += (i ? L"   " : L"") + h.vols[i].name + L" " + bytesStr(double(h.vols[i].free)) + L" free";
-        R g = panel(split(rows[2], 2, 0), fmt(L"DISK%s", h.disks.size() > 1 ? fmt(L"S  \x00D7%zu", h.disks.size()).c_str() : L""),
+        R g = panel(r, fmt(L"DISK%s", h.disks.size() > 1 ? fmt(L"S  \x00D7%zu", h.disks.size()).c_str() : L""),
                     pal::diskR, sub, rateStr(rd + wr), stats, F_MED);
+        paneGrip(P_DISK, r);
         float vmax = niceBytes(std::max(seriesMax(h, h.diskR, tL), seriesMax(h, h.diskW, tL)), 1048576.f);
         drawGrid(g, window, tR);
         GraphStyle a;
@@ -1702,14 +3110,24 @@ static void body(Host& h, double now, float dt) {
         drawSeries(gkey(h, 6), h, h.diskR, g, vmax, window, tR, a);
         drawSeries(gkey(h, 7), h, h.diskW, g, vmax, window, tR, b);
         { Dyn dyn; text(g.x + 4, g.y + 2, F_SMALL, col(pal::faint), rateStr(vmax)); }
+        healthChip(h, g, proto::HG_STORAGE, -1, 0.8f);
         uint64_t idx; float x;
         if (graphProbe(h, g, window, tR, idx, x))
             tooltip(g, x, {{pal::dim, fmt(L"%.1f s ago", tR - h.timeAt(idx))},
                            {pal::diskR, L"Read " + rateStr(h.diskR.at(idx))},
                            {pal::diskW, L"Write " + rateStr(h.diskW.at(idx))}});
+    }
+}
 
-        R n = panel(split(rows[2], 2, 1), L"NETWORK", pal::netRx, L"physical adapters",
+static void netPane(const PaneCtx& c, const R& r) {
+    Host& h = c.h;
+    const proto::Fast& f = c.f;
+    const double window = c.window, tR = c.tR, tL = c.tL;
+    {
+        uint64_t idx; float x;
+        R n = panel(r, L"NETWORK", pal::netRx, h.netLink.empty() ? L"physical adapters" : h.netLink,
                     L"\x2193 " + rateStr(f.netRx) + L"   \x2191 " + rateStr(f.netTx), L"receive   \x00B7   send", F_MED);
+        paneGrip(P_NET, r);
         float nmax = niceBytes(std::max(seriesMax(h, h.netRx, tL), seriesMax(h, h.netTx, tL)), 102400.f);
         drawGrid(n, window, tR);
         GraphStyle rx;
@@ -1719,13 +3137,23 @@ static void body(Host& h, double now, float dt) {
         drawSeries(gkey(h, 4), h, h.netRx, n, nmax, window, tR, rx);
         drawSeries(gkey(h, 5), h, h.netTx, n, nmax, window, tR, tx);
         { Dyn dyn; text(n.x + 4, n.y + 2, F_SMALL, col(pal::faint), rateStr(nmax)); }
+        healthChip(h, n, proto::HG_NETWORK, -1, 0.8f);
         if (graphProbe(h, n, window, tR, idx, x))
             tooltip(n, x, {{pal::dim, fmt(L"%.1f s ago", tR - h.timeAt(idx))},
                            {pal::netRx, L"\x2193 " + rateStr(h.netRx.at(idx))},
                            {pal::netTx, L"\x2191 " + rateStr(h.netTx.at(idx))}});
     }
+}
 
-    processTable(h, table, dt);
+// Right-click anywhere on a pane that has not used the click itself: views,
+// hiding, bringing panes back.
+static void paneMenu(int pane, const R& r) {
+    if (g_pass != 1 || !clicked(r, 1)) return;
+    auto* q = new UiReq{REQ_PANE_MENU};
+    q->pane = pane;
+    q->shown = shownPanes();
+    q->coresView = g_coresView;
+    post(q);
 }
 
 // ---------------------------------------------------------------- frame ----
@@ -1738,12 +3166,54 @@ static void drawFrame(double now, float dt) {
         in.clicks = std::move(g_in.clicks);
         in.keys = std::move(g_in.keys);
         in.chars = std::move(g_in.chars);
+        in.down = g_in.down;
+        in.released = g_in.ups > 0;
         g_in.clicks.clear();
         g_in.keys.clear();
         g_in.chars.clear();
         g_in.wheel = 0;
+        g_in.ups = 0;
     }
     for (auto& c : in.clicks) { c.x /= G.scale; c.y /= G.scale; }
+
+    // What the menus and buttons asked for since the last frame.
+    {
+        std::vector<std::pair<int, int>> cmds;
+        {
+            std::lock_guard<std::mutex> lk(g_cmdMu);
+            cmds.swap(g_cmds);
+        }
+        if (!g_root) g_root = defaultLayout();
+        for (auto [kind, arg] : cmds) {
+            g_drag.kind = 0;   // the tree is about to change under whatever was being dragged
+            g_dirty = 2;
+            switch (kind) {
+                case C_TOGGLE_PANE:
+                    if (arg > P_MACHINES && arg < P_COUNT) {
+                        if (leafOf(arg)) hidePane(arg);
+                        else showPane(arg);
+                    }
+                    break;
+                case C_RESET_LAYOUT:
+                    g_root = defaultLayout();
+                    g_machinesW = 252;
+                    g_layoutRev++;
+                    break;
+                case C_CORES_VIEW: g_coresView = arg ? 1 : 0; break;
+                case C_SETTINGS:
+                    if (g_modal.kind == M_NONE) g_modal.kind = M_SETTINGS;
+                    break;
+                case C_SHOW_HEALTH: {
+                    if (!leafOf(P_HEALTH)) showPane(P_HEALTH);
+                    if (Node* l = leafOf(P_HEALTH))
+                        l->active = static_cast<int>(std::find(l->panes.begin(), l->panes.end(), static_cast<int>(P_HEALTH)) - l->panes.begin());
+                    g_scroll[P_HEALTH] = g_scrollTarget[P_HEALTH] = 0;
+                    g_layoutRev++;
+                    break;
+                }
+            }
+        }
+    }
 
     std::lock_guard<std::mutex> lk(g_mu);
     int req = g_selReq.exchange(-1);
@@ -1770,8 +3240,20 @@ static void drawFrame(double now, float dt) {
         else continue;
         sel = g_hosts[selIdx].get();
         g_sel = sel->id;
-        g_scroll = g_scrollTarget = 0;
+        resetScroll();
     }
+
+    // Place the panes. A drag in progress is followed first, so the frame shows where things are now.
+    updateDrag(modalOpen);
+    const R area{12, 62, G.W - 24, G.H - 62 - 12};
+    const bool roomForPanes = area.w >= 200 && area.h >= 150;
+    if (roomForPanes) place(*g_root, area);
+    std::vector<Node*> leaves;
+    leavesOf(*g_root, leaves);
+    // While the selected machine is not connected, the largest graph pane says so.
+    Node* largest = nullptr;
+    for (Node* l : leaves)
+        if (!isList(l->panes[0]) && l->panes[0] != P_MACHINES && (!largest || l->r.w * l->r.h > largest->r.w * largest->r.h)) largest = l;
 
     // Anything the static layer shows goes into this signature; when it
     // changes, the layer is repainted.
@@ -1779,12 +3261,14 @@ static void drawFrame(double now, float dt) {
     auto mix = [&](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
     mix(g_hosts.size()); mix(g_sel); mix(G.theme); mix(G.pw); mix(G.ph); mix(g_windowIdx); mix(g_rateIdx);
     mix(g_sortCol); mix(g_sortDesc); mix(g_showStats); mix(static_cast<uint64_t>(now * 4.0));
-    mix(g_modal.kind);
-    uint32_t scrollBits;
-    memcpy(&scrollBits, &g_scroll, 4);
-    mix(scrollBits);
+    mix(g_modal.kind); mix(g_layoutRev); mix(g_coresView); mix(g_chipLevel); mix(g_drag.kind);
+    for (float v : g_scroll) {
+        uint32_t scrollBits;
+        memcpy(&scrollBits, &v, 4);
+        mix(scrollBits);
+    }
     for (auto& h : g_hosts) {
-        mix(h->id); mix(static_cast<uint64_t>(h->state)); mix(h->procSeq); mix(h->epoch); mix(h->haveHello);
+        mix(h->id); mix(static_cast<uint64_t>(h->state)); mix(h->procSeq); mix(h->healthSeq); mix(h->ioTrace); mix(h->epoch); mix(h->haveHello);
         mix(h->n > 0); mix(now - h->lastArrival > 3.0);
         for (wchar_t ch : h->status) mix(ch);
     }
@@ -1796,13 +3280,64 @@ static void drawFrame(double now, float dt) {
     // was painted, so repaint on the following frame as well.
     if (moved || !in.clicks.empty() || !in.keys.empty() || !in.chars.empty() || in.wheel != 0) g_dirty = 2;
 
+    int cursor = 0;
     auto ui = [&] {
-        g_block = modalOpen;
-        sidebar(now, dt);
-        if (sel) {
-            header(*sel, now);
-            body(*sel, now, dt);
+        cursor = 0;
+        // While something is being dragged, nothing underneath reacts to the mouse.
+        g_block = modalOpen || g_drag.kind == 1 || g_drag.kind == 3;
+        if (sel) header(*sel, now);
+        if (roomForPanes) {
+            std::optional<PaneCtx> ctx;
+            if (sel && sel->haveHello) {
+                const double tR = tRightOf(*sel, now), window = kWindows[g_windowIdx];
+                ctx.emplace(PaneCtx{*sel, snapOf(*sel, now, 0).f, now, window, tR, tR - window});
+            }
+            for (Node* l : leaves) {
+                const R& r = l->r;
+                if (r.w < 60 || r.h < 40) continue;
+                const int pane = l->panes[l->active];
+                if (pane == P_MACHINES) machinesPane(r, now, dt);
+                else if (!sel) continue;
+                else if (isList(pane)) listPane(*l, *sel, dt);
+                else if (!ctx) waitingPane(*sel, pane, r, l == largest);
+                else if (pane == P_CPU) cpuPane(*ctx, r);
+                else if (pane == P_CORES) coresPane(*ctx, r);
+                else if (pane == P_MEMORY) memoryPane(*ctx, r);
+                else if (pane == P_GPU) gpuPane(*ctx, r);
+                else if (pane == P_DISK) diskPane(*ctx, r);
+                else if (pane == P_NET) netPane(*ctx, r);
+                paneMenu(pane, r);
+            }
+            g_block = modalOpen;
+            gaps(*g_root, cursor);
+            if (g_drag.kind == 3 && g_pass == 1) {
+                // The pane on the move: where it came from, where it would land, and a label at the pointer.
+                Dyn dyn;
+                cursor = 3;
+                Node* src = leafOf(g_drag.pane);
+                if (src) rfill(src->r, 12, col(pal::bg, 0.5f));
+                const Drop d = dropTarget(g_drag.pane, g_drag.group, in.mx, in.my);
+                std::wstring label;
+                if (g_drag.group && src) {
+                    for (int p : src->panes) label += (label.empty() ? L"" : L" + ") + std::wstring(kPaneName[p]);
+                } else {
+                    label = kPaneName[g_drag.pane];
+                }
+                if (d.side >= 0) {
+                    const R s{d.show.x + 2, d.show.y + 2, d.show.w - 4, d.show.h - 4};
+                    rfill(s, 11, acc(pal::cpu, 0.14f, 0.2f));
+                    rstroke(s, 11, acc(pal::cpu, 0.95f, 0.35f), 2.f);
+                    if (d.side == 4) label += L"  \x00B7  add as a tab";
+                    else if (d.side == 5) label += L"  \x00B7  swap places";
+                }
+                const float w = textW(F_BODY, label) + 20;
+                const R tag{std::clamp(in.mx + 14, 4.f, std::max(4.f, G.W - w - 4)), std::clamp(in.my + 16, 4.f, std::max(4.f, G.H - 30)), w, 24};
+                rfill(tag, 7, col(0x05060A, 0.94f));
+                rstroke(tag, 7, acc(pal::cpu, 0.6f, 0.2f));
+                text(tag.x + 10, tag.y + 3, F_BODY, col(pal::text), label);
+            }
         }
+        drawTips();
         g_block = false;
         if (modalOpen) modal(now);
     };
@@ -1819,6 +3354,7 @@ static void drawFrame(double now, float dt) {
     g_pass = 1;
     G.dc->DrawImage(G.layer.Get(), D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
     ui();
+    if (g_cursor.exchange(cursor) != cursor) PostMessageW(g_hwnd, WM_APP_CURSOR, 0, 0);
     prof(1, tp);
     g_prof[2] += (g_buildAcc * 1000.0 - g_prof[2]) * 0.05;
     g_prof[3] += (g_buildCount - g_prof[3]) * 0.05;
@@ -1999,6 +3535,7 @@ static void renderThread() {
         if (hr == DXGI_STATUS_OCCLUDED) Sleep(100);
         if (hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             g_graphs.clear();
+            resetTiles();
             g_heat.bmp.Reset();
             G.target.Reset(); G.scene.Reset(); G.layer.Reset(); G.toDisplay.Reset(); G.brush.Reset(); G.dc.Reset(); G.dev.Reset(); G.sc.Reset(); G.d3dCtx.Reset(); G.d3d.Reset();
             Sleep(200);
@@ -2008,6 +3545,7 @@ static void renderThread() {
     }
     g_graphs.clear();
     g_text.clear();
+    resetTiles();
     g_heat.bmp.Reset();
 }
 
@@ -2023,8 +3561,17 @@ static void loadSettings(WINDOWPLACEMENT& wp, bool& havePlacement) {
     g_windowIdx = std::clamp(get(L"window", g_windowIdx), 0, 2);
     g_rateIdx = std::clamp(get(L"rate", g_rateIdx), 0, 3);
     g_hdrLevel = std::clamp(get(L"hdr", g_hdrLevel), 0, 3);
-    g_sortCol = std::clamp(get(L"sortColumn", g_sortCol), 0, 5);
+    g_sortCol = std::clamp(get(L"sortColumn", g_sortCol), 0, 6);
     g_sortDesc = get(L"sortDescending", g_sortDesc ? 1 : 0) != 0;
+    g_coresView = std::clamp(get(L"coresView", g_coresView), 0, 1);
+    g_chipLevel = std::clamp(get(L"healthChips", g_chipLevel), 0, 2);
+    g_showStats = get(L"frameTime", g_showStats ? 1 : 0) != 0;
+    g_machinesW = static_cast<float>(std::clamp(get(L"machinesWidth", static_cast<int>(g_machinesW)), 200, 900));
+    // The arrangement of the panes. Anything that does not read back cleanly gives the default.
+    wchar_t layout[2048] = L"";
+    GetPrivateProfileStringW(L"view", L"layout", L"", layout, 2048, f.c_str());
+    g_root = parseLayout(narrow(layout));
+    if (!g_root) g_root = defaultLayout();
     g_intervalMs = kRates[g_rateIdx];
     RECT r{get(L"left", 0), get(L"top", 0), get(L"right", 0), get(L"bottom", 0)};
     havePlacement = r.right - r.left >= 400 && r.bottom - r.top >= 300;
@@ -2043,6 +3590,11 @@ static void saveSettings(const WINDOWPLACEMENT& wp) {
     put(L"hdr", g_hdrLevel);
     put(L"sortColumn", g_sortCol);
     put(L"sortDescending", g_sortDesc ? 1 : 0);
+    put(L"coresView", g_coresView);
+    put(L"healthChips", g_chipLevel);
+    put(L"frameTime", g_showStats ? 1 : 0);
+    put(L"machinesWidth", static_cast<int>(g_machinesW));
+    if (g_root) WritePrivateProfileStringW(L"view", L"layout", widen(layoutText(*g_root)).c_str(), f.c_str());
     if (wp.length) {
         put(L"left", wp.rcNormalPosition.left);
         put(L"top", wp.rcNormalPosition.top);
@@ -2286,6 +3838,53 @@ static void handleReq(HWND hwnd, UiReq* r) {
         g_copied = (!key.empty() && setClipboard(hwnd, setupCommand(key))) ? 1 : -1;
     } else if (req->kind == REQ_COPY_WINRM) {
         g_copied = setClipboard(hwnd, winrmSetupCommand()) ? 2 : -1;
+    } else if (req->kind == REQ_ELEVATE) {
+        // Start a second copy as administrator (Windows asks first); this one
+        // closes only once that has been agreed to.
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        SHELLEXECUTEINFOW sei{sizeof(sei)};
+        sei.hwnd = hwnd;
+        sei.lpVerb = L"runas";
+        sei.lpFile = exe;
+        sei.lpParameters = g_demo ? L"--demo" : nullptr;
+        sei.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&sei)) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    } else if (req->kind == REQ_PURGE) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (Host* h = hostById(req->hostId)) h->purgeStandby();
+    } else if (req->kind == REQ_OPEN_FOLDER) {
+        const std::wstring f = settingsFile();
+        ShellExecuteW(hwnd, L"open", f.substr(0, f.find_last_of(L"\\/")).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (req->kind == REQ_PANE_MENU) {
+        if (g_background) return;   // an automated run never puts a menu on the desktop
+        enum { CMD_GRAPHS = 1, CMD_HEAT, CMD_HIDE, CMD_RESET, CMD_SETTINGS, CMD_SHOW = 100 };
+        HMENU m = CreatePopupMenu();
+        if (req->pane == P_CORES) {
+            AppendMenuW(m, MF_STRING, CMD_GRAPHS, L"A graph for each processor");
+            AppendMenuW(m, MF_STRING, CMD_HEAT, L"Heat map");
+            CheckMenuRadioItem(m, CMD_GRAPHS, CMD_HEAT, req->coresView ? CMD_HEAT : CMD_GRAPHS, MF_BYCOMMAND);
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        }
+        if (req->pane > P_MACHINES && req->pane < P_COUNT) {
+            AppendMenuW(m, MF_STRING, CMD_HIDE, fmt(L"Hide %s", kPaneName[req->pane]).c_str());
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        }
+        HMENU panes = CreatePopupMenu();
+        for (int p = P_MACHINES + 1; p < P_COUNT; p++)
+            AppendMenuW(panes, MF_STRING | (((req->shown >> p) & 1) ? MF_CHECKED : 0), CMD_SHOW + p, kPaneName[p]);
+        AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(panes), L"Panes");
+        AppendMenuW(m, MF_STRING, CMD_RESET, L"Reset layout");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, CMD_SETTINGS, L"Settings\x2026");
+        SetForegroundWindow(hwnd);
+        int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+        DestroyMenu(m);
+        if (cmd == CMD_GRAPHS || cmd == CMD_HEAT) pushCmd(C_CORES_VIEW, cmd == CMD_HEAT);
+        else if (cmd == CMD_HIDE) pushCmd(C_TOGGLE_PANE, req->pane);
+        else if (cmd == CMD_RESET) pushCmd(C_RESET_LAYOUT);
+        else if (cmd == CMD_SETTINGS) pushCmd(C_SETTINGS);
+        else if (cmd > CMD_SHOW && cmd < CMD_SHOW + P_COUNT) pushCmd(C_TOGGLE_PANE, cmd - CMD_SHOW);
     } else if (req->kind == REQ_HOST_MENU) {
         enum { CMD_RECONNECT = 1, CMD_REMOVE, CMD_AUTO, CMD_SSH, CMD_WINRM, CMD_SIGNIN, CMD_FORGET, CMD_SETUP,
                CMD_SETUP_WINRM, CMD_TRUST };
@@ -2370,17 +3969,60 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_in.my = static_cast<float>(GET_Y_LPARAM(lp));
             return 0;
         }
+        case WM_APP_HOVER: {
+            std::lock_guard<std::mutex> lk(g_inMu);
+            g_in.mx = static_cast<float>(GET_X_LPARAM(lp));
+            g_in.my = static_cast<float>(GET_Y_LPARAM(lp));
+            return 0;
+        }
         case WM_MOUSELEAVE: {
             std::lock_guard<std::mutex> lk(g_inMu);
-            g_in.mx = g_in.my = -1e5f;
+            if (!g_in.down) g_in.mx = g_in.my = -1e5f;   // a drag carries on outside the window
             return 0;
         }
         case WM_LBUTTONDOWN:
         case WM_RBUTTONDOWN: {
+            // Hold on to the mouse while the button is down, so a pane or a gap can be dragged past the window's edge.
+            if (msg == WM_LBUTTONDOWN && !g_background) SetCapture(hwnd);
             std::lock_guard<std::mutex> lk(g_inMu);
             g_in.mx = static_cast<float>(GET_X_LPARAM(lp));
             g_in.my = static_cast<float>(GET_Y_LPARAM(lp));
             g_in.clicks.push_back({g_in.mx, g_in.my, msg == WM_LBUTTONDOWN ? 0 : 1});
+            if (msg == WM_LBUTTONDOWN) g_in.down = true;
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            {
+                std::lock_guard<std::mutex> lk(g_inMu);
+                g_in.mx = static_cast<float>(GET_X_LPARAM(lp));
+                g_in.my = static_cast<float>(GET_Y_LPARAM(lp));
+                g_in.down = false;
+                g_in.ups++;
+            }
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            if (reinterpret_cast<HWND>(lp) != hwnd) {
+                std::lock_guard<std::mutex> lk(g_inMu);
+                if (g_in.down) { g_in.down = false; g_in.ups++; }
+            }
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                static const wchar_t* const shapes[4] = {IDC_ARROW, IDC_SIZEWE, IDC_SIZENS, IDC_SIZEALL};
+                SetCursor(LoadCursorW(nullptr, shapes[std::clamp(g_cursor.load(), 0, 3)]));
+                return TRUE;
+            }
+            break;
+        case WM_APP_CURSOR: {
+            // Only when the pointer really is ours: over the window, or held by a drag.
+            POINT p;
+            if (GetCapture() == hwnd || (GetCursorPos(&p) && WindowFromPoint(p) == hwnd && !g_background)) {
+                static const wchar_t* const shapes[4] = {IDC_ARROW, IDC_SIZEWE, IDC_SIZENS, IDC_SIZEALL};
+                SetCursor(LoadCursorW(nullptr, shapes[std::clamp(g_cursor.load(), 0, 3)]));
+            }
             return 0;
         }
         case WM_MOUSEWHEEL: {
@@ -2487,6 +4129,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     bool havePlacement = false;
     loadSettings(saved, havePlacement);
     bool background = GetEnvironmentVariableW(L"FARSIGHT_BACKGROUND", nullptr, 0) != 0;
+    g_background = background;
 
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = wndProc;

@@ -12,10 +12,10 @@
 namespace proto {
 
 constexpr uint32_t MAGIC = 0x54485346;   // "FSHT"
-constexpr uint16_t VERSION = 3;
+constexpr uint16_t VERSION = 6;
 constexpr uint32_t MAX_PAYLOAD = 8u << 20;
 
-enum FrameType : uint16_t { F_HELLO = 1, F_FAST = 2, F_SLOW = 3 };
+enum FrameType : uint16_t { F_HELLO = 1, F_FAST = 2, F_SLOW = 3, F_HEALTH = 4 };
 
 #pragma pack(push, 1)
 struct FrameHdr {
@@ -185,7 +185,8 @@ struct Proc {
     uint32_t threads = 0;
     float cpu = 0;        // percent of the whole machine
     float gpu = 0;        // percent of the busiest engine it touches
-    float ioBps = 0;      // read + write bytes/sec
+    float ioBps = 0;      // read + write bytes/sec the process asked for (files, pipes)
+    float netBps = 0;     // sent + received bytes/sec; only with Slow::ioTrace == 0
     uint64_t mem = 0;     // private working set
     std::string name;
 };
@@ -195,22 +196,41 @@ struct Volume {
     uint64_t total = 0, free = 0;
 };
 
+// A file a disk is being read from or written to right now.
+struct FileIo {
+    uint32_t pid = 0;                    // process whose thread issued the transfer; often System, for cached writes
+    float readBps = 0, writeBps = 0;     // bytes/sec that reached a disk
+    std::string path;
+};
+
 struct Slow {
     uint64_t uptimeMs = 0;
     uint32_t nproc = 0, nthreads = 0, nhandles = 0;
     std::vector<Proc> procs;
     std::vector<Volume> vols;
+    uint8_t ioTrace = 2;                 // 0 = files and Proc::netBps are live, 1 = needs an administrator, 2 = unavailable
+    std::vector<FileIo> files;           // busiest first
+    // What physical memory is doing, in bytes. In use is the rest of Fast::memTotal.
+    uint8_t memLists = 0;                // 1 = the three figures below are live
+    uint8_t canPurge = 0;                // 1 = this collector is allowed to empty the standby list
+    uint64_t memStandby = 0;             // cached file data and trimmed pages: handed out the moment anything asks
+    uint64_t memModified = 0;            // waiting to be written to disk before it can be reused
+    uint64_t memFree = 0;                // holds nothing (free and zeroed pages)
 };
 
 inline void encode(Writer& w, const Slow& s) {
     w.put(s.uptimeMs); w.put(s.nproc); w.put(s.nthreads); w.put(s.nhandles);
     w.put<uint32_t>(static_cast<uint32_t>(s.procs.size()));
     for (auto& p : s.procs) {
-        w.put(p.pid); w.put(p.threads); w.put(p.cpu); w.put(p.gpu); w.put(p.ioBps); w.put(p.mem);
+        w.put(p.pid); w.put(p.threads); w.put(p.cpu); w.put(p.gpu); w.put(p.ioBps); w.put(p.netBps); w.put(p.mem);
         w.str(p.name);
     }
     w.put<uint16_t>(static_cast<uint16_t>(s.vols.size()));
     for (auto& v : s.vols) { w.str(v.name); w.put(v.total); w.put(v.free); }
+    w.put(s.ioTrace);
+    w.put<uint16_t>(static_cast<uint16_t>(s.files.size()));
+    for (auto& f : s.files) { w.put(f.pid); w.put(f.readBps); w.put(f.writeBps); w.str(f.path); }
+    w.put(s.memLists); w.put(s.canPurge); w.put(s.memStandby); w.put(s.memModified); w.put(s.memFree);
 }
 
 inline bool decode(Reader& r, Slow& s) {
@@ -221,7 +241,7 @@ inline bool decode(Reader& r, Slow& s) {
     for (uint32_t i = 0; i < np && r.ok; i++) {
         Proc p;
         p.pid = r.get<uint32_t>(); p.threads = r.get<uint32_t>();
-        p.cpu = r.get<float>(); p.gpu = r.get<float>(); p.ioBps = r.get<float>();
+        p.cpu = r.get<float>(); p.gpu = r.get<float>(); p.ioBps = r.get<float>(); p.netBps = r.get<float>();
         p.mem = r.get<uint64_t>(); p.name = r.str();
         s.procs.push_back(std::move(p));
     }
@@ -231,6 +251,57 @@ inline bool decode(Reader& r, Slow& s) {
         Volume v;
         v.name = r.str(); v.total = r.get<uint64_t>(); v.free = r.get<uint64_t>();
         s.vols.push_back(std::move(v));
+    }
+    s.ioTrace = r.get<uint8_t>();
+    uint16_t nf = r.get<uint16_t>();
+    s.files.clear();
+    for (uint16_t i = 0; i < nf && r.ok; i++) {
+        FileIo f;
+        f.pid = r.get<uint32_t>(); f.readBps = r.get<float>(); f.writeBps = r.get<float>(); f.path = r.str();
+        s.files.push_back(std::move(f));
+    }
+    s.memLists = r.get<uint8_t>(); s.canPurge = r.get<uint8_t>();
+    s.memStandby = r.get<uint64_t>(); s.memModified = r.get<uint64_t>(); s.memFree = r.get<uint64_t>();
+    return r.ok;
+}
+
+// --------------------------------------------------------------- health ----
+// Facts about the hardware that should be boring: link speeds, error counters,
+// drive wear, settings that cost performance. The sampler puts them into
+// words; the viewer only lays them out, so a new check needs no new field.
+enum HealthGroup : uint8_t { HG_SYSTEM, HG_CPU, HG_MEMORY, HG_GPU, HG_STORAGE, HG_NETWORK, HG_COUNT };
+enum HealthLevel : uint8_t { HL_FINE, HL_NOTE, HL_WARN, HL_BAD };
+constexpr uint8_t HEALTH_ALL = 0xFF;
+
+struct HealthItem {
+    uint8_t group = HG_SYSTEM;
+    uint8_t index = HEALTH_ALL;   // which GPU or disk, in Hello order, when it is about one of them
+    uint8_t level = HL_FINE;
+    uint8_t headline = 0;         // 1 = the value belongs in that panel's header (the network link)
+    std::string label, value;
+    std::string note;             // what it means and what to look at, when it is not fine
+};
+
+struct Health {
+    std::vector<HealthItem> items;
+};
+
+inline void encode(Writer& w, const Health& h) {
+    w.put<uint16_t>(static_cast<uint16_t>(h.items.size()));
+    for (auto& i : h.items) {
+        w.put(i.group); w.put(i.index); w.put(i.level); w.put(i.headline);
+        w.str(i.label); w.str(i.value); w.str(i.note);
+    }
+}
+
+inline bool decode(Reader& r, Health& h) {
+    uint16_t n = r.get<uint16_t>();
+    h.items.clear();
+    for (uint16_t k = 0; k < n && r.ok; k++) {
+        HealthItem i;
+        i.group = r.get<uint8_t>(); i.index = r.get<uint8_t>(); i.level = r.get<uint8_t>(); i.headline = r.get<uint8_t>();
+        i.label = r.str(); i.value = r.str(); i.note = r.str();
+        h.items.push_back(std::move(i));
     }
     return r.ok;
 }

@@ -1,0 +1,531 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <evntcons.h>
+#include <evntrace.h>
+#include <tdh.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cwchar>
+#include <mutex>
+#include <thread>
+
+#include "iotrace.h"
+
+namespace {
+
+// Classic kernel event classes (the "MOF" providers of the system logger).
+const GUID kDiskIo = {0x3d6fa8d4, 0xfe05, 0x11d0, {0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c}};
+const GUID kFileIo = {0x90cbdc39, 0x4a3e, 0x11d1, {0x84, 0xf4, 0x00, 0x00, 0xf8, 0x04, 0x64, 0xe3}};
+const GUID kTcpIp = {0x9a280ac0, 0xc8e0, 0x11d1, {0x84, 0xe2, 0x00, 0xc0, 0x4f, 0xb9, 0x98, 0xa2}};
+const GUID kUdpIp = {0xbf3a50c5, 0xa9c9, 0x4988, {0xa0, 0x05, 0x2d, 0xf0, 0xb7, 0xc8, 0x0f, 0x80}};
+const GUID kThread = {0x3d6fa8d1, 0xfe05, 0x11d0, {0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c}};
+
+const wchar_t kPrefix[] = L"Farsight-IO-";
+const size_t kMaxFiles = 48;      // files reported per window
+const size_t kMaxNames = 400000;  // file names remembered before starting over
+
+struct Props {
+    EVENT_TRACE_PROPERTIES p;
+    wchar_t name[256];
+    wchar_t file[4];
+};
+
+Props makeProps() {
+    Props pr{};
+    pr.p.Wnode.BufferSize = sizeof(Props);
+    pr.p.LoggerNameOffset = offsetof(Props, name);
+    pr.p.LogFileNameOffset = offsetof(Props, file);
+    return pr;
+}
+
+// A real-time session that reads the system (kernel) providers.
+Props sessionProps(uint32_t salt, ULONG flags, ULONG bufferKb, ULONG minBuffers, ULONG maxBuffers) {
+    Props pr = makeProps();
+    pr.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    pr.p.Wnode.ClientContext = 1;   // timestamps from the performance counter
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    // Any GUID that is not another session's.
+    pr.p.Wnode.Guid = {salt ^ GetCurrentProcessId(), static_cast<unsigned short>(q.LowPart),
+                       static_cast<unsigned short>(q.LowPart >> 16), {0x9c, 0x41, 0x46, 0x53, 0x49, 0x47, 0x48, 0x54}};
+    pr.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+    pr.p.EnableFlags = flags;
+    pr.p.BufferSize = bufferKb;
+    pr.p.MinimumBuffers = minBuffers;
+    pr.p.MaximumBuffers = maxBuffers;
+    pr.p.FlushTimer = 1;   // seconds: how stale a quiet machine's numbers can be
+    return pr;
+}
+
+std::wstring g_sessionName;   // this process's session, for shutdown()
+std::mutex g_sessionMu;
+std::atomic<bool> g_closing{false};
+
+void stopByName(const wchar_t* name) {
+    Props pr = makeProps();
+    ControlTraceW(0, name, &pr.p, EVENT_TRACE_CONTROL_STOP);
+}
+
+bool farsightAlive(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;   // exists, but not ours to judge
+    bool alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    if (alive) {
+        wchar_t path[1024];
+        DWORD n = 1024;
+        if (QueryFullProcessImageNameW(h, 0, path, &n)) {
+            CharLowerBuffW(path, n);
+            alive = wcsstr(path, L"farsight") != nullptr;   // the pid may have been reused
+        }
+    }
+    CloseHandle(h);
+    return alive;
+}
+
+// A session whose owner was killed keeps running until the next boot. Any
+// Farsight that starts later stops the ones left behind.
+void stopStale() {
+    const ULONG kMax = 64;
+    std::vector<Props> all(kMax);
+    std::vector<EVENT_TRACE_PROPERTIES*> ptrs(kMax);
+    for (ULONG i = 0; i < kMax; i++) {
+        all[i] = makeProps();
+        ptrs[i] = &all[i].p;
+    }
+    ULONG count = 0;
+    if (QueryAllTracesW(ptrs.data(), kMax, &count) != ERROR_SUCCESS) return;
+    for (ULONG i = 0; i < count && i < kMax; i++) {
+        const wchar_t* name = all[i].name;
+        if (wcsncmp(name, kPrefix, wcslen(kPrefix)) != 0) continue;
+        DWORD pid = wcstoul(name + wcslen(kPrefix), nullptr, 10);
+        if (pid == GetCurrentProcessId() || !farsightAlive(pid)) stopByName(name);
+    }
+}
+
+std::string narrow(const wchar_t* s, size_t n) {
+    if (!n) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(n), nullptr, 0, nullptr, nullptr);
+    std::string out(len, 0);
+    WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(n), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+// Payload of a file-name event: the file object, then its path.
+bool nameEvent(EVENT_RECORD* r, uint64_t& key, std::string& path) {
+    if (r->UserDataLength < 8 + 2) return false;
+    const uint8_t* d = static_cast<const uint8_t*>(r->UserData);
+    memcpy(&key, d, 8);
+    const wchar_t* s = reinterpret_cast<const wchar_t*>(d + 8);
+    size_t n = 0, cap = (r->UserDataLength - 8) / 2;
+    while (n < cap && s[n]) n++;
+    path = narrow(s, n);
+    return true;
+}
+
+// The names of the files that were already open when tracing began: tens of
+// thousands, nearly all never asked for. Kept packed (folders stored once,
+// entries sorted for binary search) at a fraction of what a map would cost.
+struct NameStore {
+    struct Entry {
+        uint64_t key;
+        uint32_t dir, name;   // offsets into the blobs below
+    };
+    std::vector<Entry> entries;
+    std::string dirs, names;                              // NUL-terminated strings, back to back
+    std::unordered_map<std::string, uint32_t> dirIds;     // only while loading
+
+    void add(uint64_t key, const std::string& path) {
+        size_t cut = path.find_last_of(static_cast<char>(92));   // backslash
+        std::string dir = cut == std::string::npos ? std::string() : path.substr(0, cut + 1);
+        auto it = dirIds.find(dir);
+        if (it == dirIds.end()) {
+            it = dirIds.emplace(dir, static_cast<uint32_t>(dirs.size())).first;
+            dirs.append(dir.c_str(), dir.size() + 1);
+        }
+        entries.push_back({key, it->second, static_cast<uint32_t>(names.size())});
+        names.append(path.c_str() + dir.size(), path.size() - dir.size() + 1);
+    }
+    void finish() {
+        std::unordered_map<std::string, uint32_t>().swap(dirIds);
+        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.key < b.key; });
+        entries.shrink_to_fit();
+        dirs.shrink_to_fit();
+        names.shrink_to_fit();
+    }
+    const Entry* find(uint64_t key) const {
+        auto it = std::lower_bound(entries.begin(), entries.end(), key, [](const Entry& e, uint64_t k) { return e.key < k; });
+        return it != entries.end() && it->key == key && it->name != UINT32_MAX ? &*it : nullptr;
+    }
+    std::string path(const Entry& e) const { return std::string(dirs.c_str() + e.dir) + (names.c_str() + e.name); }
+    void erase(uint64_t key) {
+        if (const Entry* e = find(key)) const_cast<Entry*>(e)->name = UINT32_MAX;
+    }
+};
+
+struct FileKey {
+    uint32_t pid;
+    uint64_t file;
+    bool operator==(const FileKey& o) const { return pid == o.pid && file == o.file; }
+};
+struct FileKeyHash {
+    size_t operator()(const FileKey& k) const { return std::hash<uint64_t>()(k.file * 0x9E3779B97F4A7C15ull ^ k.pid); }
+};
+struct Rw {
+    uint64_t read = 0, written = 0;
+};
+
+}  // namespace
+
+struct IoTrace::Impl {
+    std::atomic<Status> status{Unavailable};
+    TRACEHANDLE session = 0;
+    std::wstring name;
+    std::thread consumer;
+    int64_t freq = 1;
+
+    // ---- consumer thread only ----
+    std::unordered_map<uint64_t, std::string> names;   // file object -> device path, for files opened since
+    NameStore older;                                   // ... and for the ones that were open already
+    std::unordered_map<uint32_t, uint32_t> threads;    // thread id -> process id
+    std::unordered_map<uint32_t, IoProc> procs;
+    std::unordered_map<FileKey, Rw, FileKeyHash> files;
+    int64_t winStart = 0;
+    std::vector<std::pair<std::string, std::string>> devices;   // "\Device\HarddiskVolume3" -> "C:"
+    int64_t devicesAt = 0;
+    int diskTid = -2, diskSize = 8, diskFile = 24;   // payload offsets; -2 = not worked out yet
+    Counters cnt;
+
+    // ---- files that were already open: listed by a second, short-lived session ----
+    std::thread lister;
+    std::mutex listMu;
+    NameStore listing;   // the lister's alone until listReady, then handed over under listMu
+    std::atomic<bool> listReady{false};
+
+    // ---- shared ----
+    mutable std::mutex mu;
+    IoWindow published;
+    int64_t publishedAt = 0;
+    Counters cntPublished;
+
+    int64_t qpc() const {
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        return q.QuadPart;
+    }
+
+    void loadDevices() {
+        devices.clear();
+        wchar_t target[512];
+        for (wchar_t c = L'A'; c <= L'Z'; c++) {
+            wchar_t drive[3] = {c, L':', 0};
+            if (!QueryDosDeviceW(drive, target, 512)) continue;
+            devices.emplace_back(narrow(target, wcslen(target)), std::string(1, static_cast<char>(c)) + ":");
+        }
+        devicesAt = qpc();
+    }
+
+    std::string dosPath(const std::string& dev) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            for (auto& d : devices)
+                if (dev.size() > d.first.size() && dev[d.first.size()] == '\\' && dev.compare(0, d.first.size(), d.first) == 0)
+                    return d.second + dev.substr(d.first.size());
+            // A volume mounted since the table was read.
+            if (attempt == 0 && dev.rfind("\\Device\\Harddisk", 0) == 0 && qpc() - devicesAt > freq * 10) loadDevices();
+            else break;
+        }
+        if (dev.rfind("\\Device\\Mup\\", 0) == 0) return "\\" + dev.substr(11);
+        return dev;
+    }
+
+    // Where the fields of a disk read/write event sit. Asked of Windows once,
+    // with the long-standing layout as the fallback.
+    void diskLayout(EVENT_RECORD* r) {
+        diskTid = r->UserDataLength >= 52 ? 48 : -1;
+        ULONG size = 0;
+        if (TdhGetEventInformation(r, 0, nullptr, nullptr, &size) != ERROR_INSUFFICIENT_BUFFER) return;
+        std::vector<uint8_t> buf(size);
+        auto* info = reinterpret_cast<TRACE_EVENT_INFO*>(buf.data());
+        if (TdhGetEventInformation(r, 0, nullptr, info, &size) != ERROR_SUCCESS) return;
+        const int ptr = (r->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) ? 4 : 8;
+        int off = 0, tid = -1, sz = -1, file = -1;
+        for (ULONG i = 0; i < info->TopLevelPropertyCount; i++) {
+            const EVENT_PROPERTY_INFO& p = info->EventPropertyInfoArray[i];
+            const wchar_t* nm = reinterpret_cast<const wchar_t*>(buf.data() + p.NameOffset);
+            if (!_wcsicmp(nm, L"IssuingThreadId")) tid = off;
+            else if (!_wcsicmp(nm, L"TransferSize")) sz = off;
+            else if (!_wcsicmp(nm, L"FileObject")) file = off;
+            if (p.Flags & (PropertyStruct | PropertyParamLength | PropertyParamCount)) break;
+            int w = 0;
+            switch (p.nonStructType.InType) {
+                case TDH_INTYPE_INT8: case TDH_INTYPE_UINT8: w = 1; break;
+                case TDH_INTYPE_INT16: case TDH_INTYPE_UINT16: w = 2; break;
+                case TDH_INTYPE_INT32: case TDH_INTYPE_UINT32: case TDH_INTYPE_HEXINT32: case TDH_INTYPE_BOOLEAN: w = 4; break;
+                case TDH_INTYPE_INT64: case TDH_INTYPE_UINT64: case TDH_INTYPE_HEXINT64: case TDH_INTYPE_FILETIME: w = 8; break;
+                case TDH_INTYPE_POINTER: case TDH_INTYPE_SIZET: w = ptr; break;
+                default: w = 0;
+            }
+            if (!w) break;
+            off += w;
+        }
+        if (sz < 0 || file < 0 || file + ptr > r->UserDataLength) return;   // not what was expected: keep the fallback
+        diskSize = sz;
+        diskFile = file;
+        diskTid = tid >= 0 && tid + 4 <= r->UserDataLength ? tid : -1;
+        cnt.tdh = true;
+    }
+
+    uint32_t pidOfThread(uint32_t tid) {
+        auto it = threads.find(tid);
+        if (it != threads.end()) return it->second;
+        uint32_t pid = 0;
+        if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid)) {
+            pid = GetProcessIdOfThread(h);
+            CloseHandle(h);
+        }
+        if (pid) threads[tid] = pid;
+        else cnt.unknownThread++;
+        return pid;
+    }
+
+    // A name learned since tracing began wins over the older list.
+    bool named(uint64_t file) const { return names.count(file) || older.find(file); }
+    std::string nameOf(uint64_t file) const {
+        auto it = names.find(file);
+        if (it != names.end()) return it->second;
+        const NameStore::Entry* e = older.find(file);
+        return e ? older.path(*e) : std::string();
+    }
+
+    void publish() {
+        IoWindow w;
+        w.seconds = 1.0;
+        w.procs = std::move(procs);
+        std::vector<std::pair<FileKey, Rw>> top;
+        top.reserve(files.size());
+        for (auto& kv : files)
+            if (named(kv.first.file)) top.push_back(kv);   // the few without a name say nothing useful
+        size_t keep = std::min(kMaxFiles, top.size());
+        std::partial_sort(top.begin(), top.begin() + keep, top.end(), [](const auto& a, const auto& b) {
+            return a.second.read + a.second.written > b.second.read + b.second.written;
+        });
+        for (size_t i = 0; i < keep; i++) {
+            IoFile f;
+            f.pid = top[i].first.pid;
+            f.read = top[i].second.read;
+            f.written = top[i].second.written;
+            f.path = dosPath(nameOf(top[i].first.file));
+            w.files.push_back(std::move(f));
+        }
+        procs.clear();
+        files.clear();
+        cnt.nameMap = names.size() + older.entries.size();
+        cnt.threadMap = threads.size();
+        std::lock_guard<std::mutex> lk(mu);
+        w.seq = published.seq + 1;
+        published = std::move(w);
+        publishedAt = qpc();
+        cntPublished = cnt;
+    }
+
+    void onEvent(EVENT_RECORD* r) {
+        cnt.events++;
+        if (listReady.exchange(false)) {
+            std::lock_guard<std::mutex> lk(listMu);
+            older = std::move(listing);
+            listing = NameStore();
+        }
+        // Totals are cut into one-second windows by the events' own
+        // timestamps, so a late delivery cannot smear one second into the next.
+        const int64_t ts = r->EventHeader.TimeStamp.QuadPart;
+        if (!winStart) winStart = ts;
+        if (ts - winStart >= freq) {
+            publish();
+            winStart += (ts - winStart) / freq * freq;
+        }
+
+        const GUID& g = r->EventHeader.ProviderId;
+        const UCHAR op = r->EventHeader.EventDescriptor.Opcode;
+        const uint8_t* d = static_cast<const uint8_t*>(r->UserData);
+        const USHORT len = r->UserDataLength;
+        auto u32 = [&](int off) { uint32_t v = 0; if (off >= 0 && off + 4 <= len) memcpy(&v, d + off, 4); return v; };
+        auto u64 = [&](int off) { uint64_t v = 0; if (off >= 0 && off + 8 <= len) memcpy(&v, d + off, 8); return v; };
+
+        if (IsEqualGUID(g, kDiskIo)) {
+            if (op != 10 && op != 11) return;   // read, write
+            if (diskTid == -2) diskLayout(r);
+            cnt.disk++;
+            // The event is logged when the transfer completes, on whatever
+            // thread that happens to be: the thread that asked is in the payload.
+            uint32_t pid = diskTid >= 0 ? pidOfThread(u32(diskTid)) : 0;
+            if (!pid && r->EventHeader.ProcessId != 0xFFFFFFFF) pid = r->EventHeader.ProcessId;
+            uint64_t file = u64(diskFile);
+            Rw& rw = files[FileKey{pid, file}];
+            (op == 10 ? rw.read : rw.written) += u32(diskSize);
+            if (!named(file)) cnt.unnamedDisk++;
+        } else if (IsEqualGUID(g, kFileIo)) {
+            uint64_t key;
+            if (op == 0 || op == 32 || op == 36) {   // name, opened, already open
+                std::string path;
+                if (!nameEvent(r, key, path)) return;
+                if (names.size() >= kMaxNames) names.clear();
+                names[key] = std::move(path);
+                cnt.names++;
+            } else if (op == 35) {   // closed for good
+                names.erase(u64(0));
+                older.erase(u64(0));
+            }
+        } else if (IsEqualGUID(g, kTcpIp) || IsEqualGUID(g, kUdpIp)) {
+            // Payload starts with the owning process and the byte count.
+            if (op == 10 || op == 26) procs[u32(0)].netSent += u32(4);            // send, IPv4 and IPv6
+            else if (op == 11 || op == 27) procs[u32(0)].netReceived += u32(4);   // receive
+            // Data sent again (14, 30) and connection attempts retried (16, 32): both are what
+            // the system-wide retransmit counter counts.
+            else if ((op == 14 || op == 30 || op == 16 || op == 32) && IsEqualGUID(g, kTcpIp)) procs[u32(0)].retransmits++;
+            else return;
+            cnt.net++;
+        } else if (IsEqualGUID(g, kThread)) {
+            if (op == 1 || op == 3) threads[u32(4)] = u32(0);   // started, or already running
+            else if (op == 2 || op == 4) threads.erase(u32(4));
+            cnt.threads++;
+        }
+    }
+
+    static void WINAPI callback(EVENT_RECORD* r) { static_cast<Impl*>(r->UserContext)->onEvent(r); }
+
+    void consume() {
+        EVENT_TRACE_LOGFILEW lf{};
+        lf.LoggerName = const_cast<wchar_t*>(name.c_str());
+        lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+        lf.EventRecordCallback = callback;
+        lf.Context = this;
+        TRACEHANDLE h = OpenTraceW(&lf);
+        if (h == INVALID_PROCESSTRACE_HANDLE) {
+            status = Unavailable;
+            return;
+        }
+        ProcessTrace(&h, 1, nullptr, nullptr);   // returns when the session stops
+        CloseTrace(h);
+    }
+
+    // Windows names the files that are already open only when a trace session
+    // ends. So a second session is started and ended at once, purely for that
+    // list; files opened from now on are named by the main session as they open.
+    static void WINAPI listCallback(EVENT_RECORD* r) {
+        Impl* self = static_cast<Impl*>(r->UserContext);
+        const UCHAR op = r->EventHeader.EventDescriptor.Opcode;
+        if (!IsEqualGUID(r->EventHeader.ProviderId, kFileIo) || (op != 0 && op != 32 && op != 36)) return;
+        uint64_t key;
+        std::string path;
+        if (!nameEvent(r, key, path)) return;
+        if (self->listing.entries.size() < kMaxNames) self->listing.add(key, path);
+    }
+
+    void listOpenFiles() {
+        std::wstring ln = name + L"-names";
+        stopByName(ln.c_str());
+        Props pr = sessionProps(0xFA251648u, EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_DISK_FILE_IO, 256, 64, 512);
+        TRACEHANDLE s = 0;
+        if (g_closing || StartTraceW(&s, ln.c_str(), &pr.p) != ERROR_SUCCESS) return;
+        EVENT_TRACE_LOGFILEW lf{};
+        lf.LoggerName = const_cast<wchar_t*>(ln.c_str());
+        lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        lf.EventRecordCallback = listCallback;
+        lf.Context = this;
+        TRACEHANDLE h = OpenTraceW(&lf);
+        if (h == INVALID_PROCESSTRACE_HANDLE) {
+            stopByName(ln.c_str());
+            return;
+        }
+        std::thread reader([&] { ProcessTrace(&h, 1, nullptr, nullptr); });
+        Sleep(250);   // let the reader attach before the session ends
+        stopByName(ln.c_str());
+        reader.join();
+        CloseTrace(h);
+        {
+            std::lock_guard<std::mutex> lk(listMu);
+            listing.finish();
+        }
+        listReady = true;
+    }
+
+    void start() {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart;
+        stopStale();
+        name = kPrefix + std::to_wstring(GetCurrentProcessId());
+
+        // Disk transfers (with file names), TCP and UDP traffic, and thread
+        // start/exit so a transfer can be traced back to its process.
+        Props pr = sessionProps(0xFA251647u,
+                                EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_DISK_FILE_IO | EVENT_TRACE_FLAG_NETWORK_TCPIP |
+                                    EVENT_TRACE_FLAG_THREAD,
+                                64, 32, 128);
+        ULONG e = StartTraceW(&session, name.c_str(), &pr.p);
+        if (e == ERROR_ALREADY_EXISTS) {
+            stopByName(name.c_str());
+            e = StartTraceW(&session, name.c_str(), &pr.p);
+        }
+        if (e != ERROR_SUCCESS) {
+            status = (e == ERROR_ACCESS_DENIED || e == ERROR_PRIVILEGE_NOT_HELD) ? NeedsAdmin : Unavailable;
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_sessionMu);
+            g_sessionName = name;
+        }
+        g_closing = false;
+        loadDevices();
+        status = Running;
+        consumer = std::thread([this] { consume(); });
+        lister = std::thread([this] { listOpenFiles(); });
+    }
+
+    void stop() {
+        if (lister.joinable()) lister.join();
+        if (session) {
+            IoTrace::shutdown();
+            session = 0;
+        }
+        if (consumer.joinable()) consumer.join();
+    }
+};
+
+IoTrace::IoTrace() : d(new Impl) { d->start(); }
+IoTrace::~IoTrace() { d->stop(); }
+
+IoTrace::Status IoTrace::status() const { return d->status; }
+
+bool IoTrace::latest(IoWindow& out) {
+    out = IoWindow{};
+    if (d->status != Running) return false;
+    std::lock_guard<std::mutex> lk(d->mu);
+    // A window only closes when a later event arrives. If none has for a
+    // while the machine really is that quiet, and the old numbers are stale.
+    if (!d->published.seq || d->qpc() - d->publishedAt > d->freq * 3) return false;
+    out = d->published;
+    return true;
+}
+
+void IoTrace::shutdown() {
+    g_closing = true;
+    std::lock_guard<std::mutex> lk(g_sessionMu);
+    if (g_sessionName.empty()) return;
+    stopByName((g_sessionName + L"-names").c_str());
+    stopByName(g_sessionName.c_str());
+    g_sessionName.clear();
+}
+
+IoTrace::Counters IoTrace::counters() const {
+    std::lock_guard<std::mutex> lk(d->mu);
+    Counters c = d->cntPublished;
+    if (d->session) {
+        Props pr = makeProps();
+        if (ControlTraceW(d->session, nullptr, &pr.p, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS)
+            c.lost = pr.p.EventsLost + pr.p.RealTimeBuffersLost;
+    }
+    return c;
+}

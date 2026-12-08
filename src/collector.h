@@ -16,8 +16,14 @@ public:
     proto::Hello hello() const;
     void sampleFast(proto::Fast& out);   // cheap: safe at 20+ Hz
     void sampleSlow(proto::Slow& out);   // process list etc: ~1 Hz
+    void sampleHealth(proto::Health& out);   // link speeds, error counters, drive health: every few seconds, own thread
 
     static bool killProcess(uint32_t pid);
+
+    // Empties the standby list: cached file data is dropped (nothing is lost;
+    // it is read from disk again when next needed). Administrators only.
+    static bool canPurgeStandby();
+    static bool purgeStandby();
 
     // Diagnostics for --dump: per-core utilisation from the tick-based kernel
     // counters, to compare against the cycle-accurate numbers in Fast::cores.
