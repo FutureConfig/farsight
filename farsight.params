@@ -1,0 +1,11 @@
+# Farsight's parameters: values that are configuration rather than code.
+# build.cmd packs this file into farsight.exe, which reads it at start-up.
+# Lines are "name = value"; a line starting with # is a comment.
+
+# The Aptabase app that usage statistics are reported to ("A-US-..." or
+# "A-EU-..."). Leave the value empty for a build with no usage statistics:
+# nothing is collected and nothing is sent.
+aptabase_key = A-US-3763940359
+
+# Where "Privacy details" in the Usage statistics dialog leads.
+privacy_url = https://github.com/FutureConfig/farsight#usage-statistics

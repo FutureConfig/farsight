@@ -4,12 +4,15 @@
 // %TEMP% and copied to remote machines over scp on first connect.
 101 RCDATA "build\\farsight-agent.exe"
 
+// Configuration, kept out of the code: see farsight.params.
+102 RCDATA "farsight.params"
+
 1 RT_MANIFEST "src\\farsight.manifest"
 1 ICON "src\\farsight.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0, 2, 0, 0
-PRODUCTVERSION 0, 2, 0, 0
+FILEVERSION 0, 3, 0, 0
+PRODUCTVERSION 0, 3, 0, 0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -19,8 +22,8 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "Farsight remote task manager"
             VALUE "ProductName", "Farsight"
-            VALUE "FileVersion", "0.2.0.0"
-            VALUE "ProductVersion", "0.2.0.0"
+            VALUE "FileVersion", "0.3.0.0"
+            VALUE "ProductVersion", "0.3.0.0"
         END
     END
     BLOCK "VarFileInfo"

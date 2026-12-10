@@ -60,7 +60,8 @@ missing: open it, and every machine is just *there*, moving.
   sRGB. On an SDR display it simply looks sharp.
 - **Smooth, and cheap.** Graphs scroll at your monitor's refresh rate from cached
   GPU geometry, for a fraction of a millisecond of CPU per frame.
-- **Small.** One executable of about 1.5 MB. No installer, no runtime, no telemetry.
+- **Small.** One executable of about 1.5 MB. No installer and no runtime.
+  [Usage statistics](#usage-statistics) are anonymous, and you can switch them off.
 
 ## See it in ten seconds
 
@@ -170,6 +171,7 @@ it are in **[docs/SETUP.md](docs/SETUP.md)**.
 | Quieten the chips | **Settings**: warnings only, or off |
 | See the network link speed | it is beside the **NETWORK** title |
 | See frame time | F3, or **Settings** |
+| Choose what Farsight reports about its own use | **Settings**, then **Usage statistics** |
 
 The Files view, the Net column, Clear standby, drive health and the name of the
 program behind resent packets need an administrator's view of the machine.
@@ -194,7 +196,8 @@ stutters because the cache is not given up fast enough.
 Window position, the arrangement of the panes, time window, sample rate, HDR
 level and sort order are remembered in `%APPDATA%\Farsight\settings.ini`; the
 machine list is in `hosts.txt` beside it. **Settings** has a button that opens
-the folder.
+the folder. `telemetry.ini` there holds your usage-statistics choices and the
+random install id, and `telemetry-log.jsonl` lists every event that was sent.
 
 ### Machines that are not on your network
 
@@ -317,12 +320,64 @@ A tool that copies a program to other computers should be plain about it.
 - **On your PC:** a machine list, view settings and any WinRM sign-ins you chose
   to save, all under `%APPDATA%\Farsight`. An SSH key is created only if you had
   none, and only after asking.
-- **Nowhere else.** There is no account, no cloud, no telemetry and no update
-  check. The source is all here.
+- **To the internet:** only the viewer's own [usage statistics](#usage-statistics),
+  which are anonymous and can be switched off. A watched PC sends nothing
+  anywhere but back to your viewer. There is no account, no cloud service and no
+  update check. The source is all here.
 
 Security software may still object: pushing and running an executable remotely
 is the same shape as tools it is right to be wary of. If a helper is quarantined,
 the machine's card says the agent could not be copied or started.
+
+## Usage statistics
+
+Farsight tells its author how many people use it and what they use it for. It
+comes in two kinds, both anonymous and both sent by the viewer to
+[Aptabase](https://aptabase.com), an analytics service that works out a country
+and region from the connection and keeps a visitor hash that changes daily, but
+does not store your IP address. **Settings**, then **Usage statistics**, has a
+switch for each, and **See what has been sent** opens a local log of every
+event (each line marked `basic` or `detailed`).
+
+<p align="center">
+  <img src="docs/screenshot-usage.png" width="720" alt="The Usage statistics dialog, with a switch for the install count and one for detailed usage. Along the bottom of the window is the bar that asks about detailed usage once.">
+</p>
+
+**Install count (on unless you turn it off).** `app_started` when Farsight
+starts and `app_active` once a day while it runs. They carry Farsight's version,
+the Windows version and build, the processor architecture, your Windows language
+and region setting (such as `en-US`), a **random install id** made once on your
+PC (so one install is not counted twice), how many times Farsight has been
+started, the week it was first run and the days since, whether it was started as
+the demo, and whether detailed usage is on.
+
+**Detailed usage (off unless you turn it on).** Farsight asks once, in a bar
+along the bottom of the window. Saying yes adds:
+
+| Event | What it says |
+| --- | --- |
+| `app_started` (more fields) | this PC's processor count, memory, screen size, monitor count and display scaling; the kind of folder the exe runs from (Downloads, Desktop, Program Files, not the path); whether Farsight is elevated; how many machines are in the list and how many are pinned to SSH or WinRM; sample rate, time window, HDR on or off and its level, graphs or heat map, chip level, how many panes are hidden and whether the layout was changed |
+| `feature_used` | the first use in a session of: the Files view, the Health view, the heat map, moving, resizing or hiding a pane, resetting the layout, Settings, End process, Clear standby, adding or removing a machine, copying a setup command, Restart as administrator, an SSH session, a WinRM session |
+| `daily_summary` | once a day: hours running, machines in the list, how many are connected, and over which transport |
+| `session_ended` | how long Farsight ran and how many machines were in the list |
+| `telemetry_enabled`, `app_upgraded` | that detailed usage was switched on, and a change of version |
+
+**Never sent, in either kind:** the name or address of any machine, yours or the
+ones you watch; user names; process names; file names or paths; anything you
+type; any reading taken from a machine. Every value comes from a fixed list in
+the code ([`src/telemetry.cpp`](src/telemetry.cpp) and the calls to it in
+`src/app.cpp`). At most 150 events a day leave one install. The agent on a
+watched PC contains none of this code.
+
+Turning a switch off stops that kind at once and discards anything still
+waiting to be sent. A copy you build yourself reports to the same Aptabase app,
+marked as a test build while it runs from its `build` folder. The key is not in
+the code: it is the `aptabase_key` line of [`farsight.params`](farsight.params).
+Empty that value and the build has no usage statistics at all, and says so in
+the dialog.
+
+GitHub also shows the repository's owner anonymous download counts for each
+release and two weeks of visit counts, as it does for any public repository.
 
 ## Status
 
@@ -355,6 +410,10 @@ What has not, yet:
   reports, not yet on a real one. `farsight-agent.exe --raidparse <file>` shows
   what Farsight makes of a saved `rcadm -M -qa` report; if it gets yours wrong,
   that file is what a bug report needs (it contains drive serial numbers).
+- **Usage statistics over time.** What is sent, the two switches and the log
+  were checked against a stand-in on the same PC, and one test session was sent
+  to Aptabase and shown there. The once-a-day events and the daily limit have
+  not been seen in a real run.
 - **Clear standby on a real machine.** The button, the dialog and the readout
   are tested against invented machines, and real ones report that they allow
   it; the call itself has not been made on one.
@@ -393,6 +452,8 @@ instead, so a copy of Farsight that is already running does not block the build.
 | `src/agent.cpp` | the remote agent: sample, write frames to stdout |
 | `src/model.h` | per-machine history and the SSH and WinRM connection threads |
 | `src/app.cpp` | window, HDR renderer, UI |
+| `src/telemetry.cpp` | the viewer's anonymous usage statistics (not part of the agent) |
+| `farsight.params` | configuration kept out of the code: the Aptabase key and the privacy link. The build packs it into the exe |
 | `src/demo.h` | the invented machines behind `--demo` |
 | `setup/Enable-FarsightTarget.ps1` | prepares a PC to be watched (SSH or WinRM), with undo |
 
@@ -408,6 +469,11 @@ Handy when something misbehaves:
 - `FARSIGHT_LOG=<file>` records every ssh, scp and WinRM attempt and how it ended.
 - `FARSIGHT_DATA=<folder>` keeps the machine list, settings and sign-ins
   somewhere else, for portable use or for running a test build beside a live one.
+- `FARSIGHT_TELEMETRY_URL=http://127.0.0.1:<port>` sends usage statistics to a
+  stand-in on this PC instead of Aptabase (only a local address is accepted),
+  and `FARSIGHT_TELEMETRY_DEBUG=1` marks them as coming from a test build, which
+  Aptabase keeps apart from real use. A copy run from a `build` folder is marked
+  that way by itself.
 
 ## Licence
 

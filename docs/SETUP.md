@@ -121,5 +121,5 @@ ssh, scp and WinRM attempt is recorded with how it ended.
 | watched PC with an AMD RAID device in use and RAIDXpert2 installed | nothing is left behind: the sampler, as an administrator, runs RAIDXpert2's own `rcadm.exe -M -qa` every two minutes to read array and disk state. It is not run on any other machine | nothing to remove |
 | watched PC, `administrators_authorized_keys` | one line: the Farsight PC's public key | `Enable-FarsightTarget.ps1 -Undo -PublicKey …` |
 | Farsight PC, `%USERPROFILE%\.ssh\id_ed25519` | your SSH key (only created if you had none) | delete the two `id_ed25519*` files |
-| Farsight PC, `%APPDATA%\Farsight\` | machine list, view settings, saved WinRM sign-ins | delete the folder |
+| Farsight PC, `%APPDATA%\Farsight\` | machine list, view settings, saved WinRM sign-ins, usage-statistics choices and the log of what was sent | delete the folder |
 | Farsight PC, WinRM TrustedHosts | names you approved | `Set-Item WSMan:\localhost\Client\TrustedHosts ''` (elevated) |

@@ -5,6 +5,7 @@
 // waits on a machine that is slow to answer.
 #include "model.h"
 #include "demo.h"
+#include "telemetry.h"
 
 #include <windowsx.h>
 #include <shellapi.h>
@@ -49,7 +50,7 @@ static struct {
 } g_in;
 
 enum ReqKind { REQ_HOST_MENU = 1, REQ_PROC_MENU, REQ_ADD, REQ_REMOVE, REQ_COPY_SSH, REQ_COPY_WINRM, REQ_ELEVATE, REQ_PURGE,
-               REQ_PANE_MENU, REQ_OPEN_FOLDER };
+               REQ_PANE_MENU, REQ_OPEN_FOLDER, REQ_OPEN_USAGE_LOG, REQ_OPEN_PRIVACY };
 struct UiReq {
     int kind = 0, hostId = 0;
     uint32_t pid = 0;
@@ -1674,7 +1675,9 @@ static void updateDrag(bool modalOpen) {
         if (!in.down) g_drag.kind = 0;
         else if (fabsf(in.mx - g_drag.px) + fabsf(in.my - g_drag.py) > 7) g_drag.kind = 3;
     } else if (g_drag.kind == 3 && !in.down) {
-        applyDrop(g_drag.pane, g_drag.group, dropTarget(g_drag.pane, g_drag.group, in.mx, in.my));
+        const Drop d = dropTarget(g_drag.pane, g_drag.group, in.mx, in.my);
+        if (d.side >= 0) telemetry::used(telemetry::Use::PaneMoved);
+        applyDrop(g_drag.pane, g_drag.group, d);
         g_drag.kind = 0;
     }
 }
@@ -1696,6 +1699,7 @@ static void gaps(Node& n, int& cursor) {
             // From here on the children's sizes are their lengths in pixels, so the two
             // neighbours can trade length while the rest stay exactly as they are.
             for (auto& k : n.kids) k->size = std::max(1.f, n.vert ? k->r.h : k->r.w);
+            telemetry::used(telemetry::Use::PaneResized);
             g_drag.kind = 1;
             g_drag.node = &n;
             g_drag.index = i;
@@ -1816,8 +1820,8 @@ static uint64_t gkey(const Host& h, int slot, int variant = 0) {
 // Adding and removing machines happens in the app's own UI. A dialog is drawn
 // entirely in the per-frame pass, so it sits above the graphs, which keep
 // running dimmed underneath.
-enum { M_NONE, M_ADD, M_REMOVE, M_PURGE, M_SETTINGS };
-constexpr wchar_t kVersion[] = L"0.2.0";
+enum { M_NONE, M_ADD, M_REMOVE, M_PURGE, M_SETTINGS, M_USAGE };
+constexpr wchar_t kVersion[] = L"0.3.0";
 
 static bool isElevated() {
     static const bool yes = [] {
@@ -1854,6 +1858,39 @@ static struct {
 } g_modal;
 static std::atomic<int> g_copied{0};      // window thread -> UI: the clipboard now holds a setup command
 static std::atomic<int> g_askRemove{0};   // window thread -> UI: ask before removing this machine
+
+static std::vector<std::wstring> wrapText(int font, const std::wstring& s, float maxW);
+
+// What a detailed start-up event says about how Farsight is set up: counts and
+// choices only, never a machine's name or address. Call with g_mu held.
+static telemetry::Props usageExtras() {
+    int remote = 0, ssh = 0, winrm = 0;
+    for (auto& h : g_hosts) {
+        if (h->local) continue;
+        remote++;
+        const Transport p = h->pref.load();
+        ssh += p == Transport::Ssh;
+        winrm += p == Transport::WinRm;
+    }
+    int hidden = 0;
+    const uint32_t shown = g_root ? shownPanes() : ~0u;
+    for (int p = P_CPU; p < P_COUNT; p++) hidden += !((shown >> p) & 1);
+    telemetry::Props p;
+    p.b("demo", g_demo)
+        .b("elevated", isElevated())
+        .n("machines", remote)
+        .n("machines_ssh_only", ssh)
+        .n("machines_winrm_only", winrm)
+        .n("sample_hz", 1000 / kRates[g_rateIdx])
+        .n("window_s", kWindows[g_windowIdx])
+        .b("hdr_display", G.hdr)
+        .n("hdr_level", g_hdrLevel)
+        .s("processors_view", g_coresView == 1 ? "heat_map" : "graphs")
+        .n("health_chips", g_chipLevel)
+        .n("panes_hidden", hidden)
+        .b("custom_layout", g_root && layoutText(*g_root) != layoutText(*defaultLayout()));
+    return p;
+}
 
 static void openAdd() {
     g_modal.kind = M_ADD;
@@ -2099,6 +2136,67 @@ static void modal(double now) {
 
         text(x0, box.b() - 38, F_SMALL, col(pal::faint), fmt(L"Farsight %s", kVersion));
         R done{box.r() - 28 - 110, box.b() - 24 - 36, 110, 36};
+        R usage{done.x - 10 - 160, done.y, 160, 36};
+        const bool openUsage = button(usage, L"Usage statistics");
+        const bool close = button(done, L"Done", 1) || enter || esc;
+        if (openUsage) g_modal.kind = M_USAGE;
+        else if (close) g_modal.kind = M_NONE;
+        return;
+    }
+
+    if (g_modal.kind == M_USAGE) {
+        // What Farsight reports about its own use, and the switches for it.
+        const bool can = telemetry::available();
+        const float bh = can ? 410.f : 190.f;
+        R box{(G.W - 620) * 0.5f, std::max(12.f, (G.H - bh) * 0.5f), 620, bh};
+        rfill(box, 14, col(0x0F131B));
+        rstroke(box, 14, col(0x2A3550));
+        const float x0 = box.x + 28, w = box.w - 56;
+        float y = box.y + 22;
+        text(x0, y, F_MED, col(pal::text), L"Usage statistics");
+        y += 42;
+        auto note = [&](const std::wstring& s, const D2D1_COLOR_F& c) {
+            for (auto& line : wrapText(F_SMALL, s, w)) {
+                text(x0, y, F_SMALL, c, line);
+                y += 18;
+            }
+        };
+        auto toggle = [&](const wchar_t* label, bool on) {
+            text(x0, y + 6, F_BOLD, col(pal::text), label);
+            float endX = 0;
+            const int v = segmentedAt(x0 + w - 104, y, {L"Off", L"On"}, on ? 1 : 0, endX);
+            y += 38;
+            return v;
+        };
+        if (!can) {
+            note(L"This build has no usage statistics: nothing is collected and nothing is sent.", col(pal::dim));
+        } else {
+            note(L"Farsight can tell its author how many people use it and what they use it for. Both kinds below are "
+                 L"anonymous and go to Aptabase, an analytics service that records the country and region a report came "
+                 L"from but does not store your IP address.",
+                 col(pal::dim));
+            y += 12;
+            if (int v = toggle(L"Count this install", telemetry::basic()); v >= 0) telemetry::setBasic(v == 1);
+            note(L"On unless you turn it off. Sent when Farsight starts and once a day while it runs: Farsight's "
+                 L"version, the Windows version and a random id made on this PC.",
+                 col(pal::dim));
+            y += 12;
+            if (int v = toggle(L"Share detailed usage", telemetry::detailed()); v >= 0)
+                telemetry::setDetailed(v == 1, "settings", usageExtras());
+            note(L"Off unless you turn it on. Adds which features get used, how many machines you watch and whether "
+                 L"they connect over SSH or WinRM, your display settings, and this PC's processor count, memory and "
+                 L"screen size.",
+                 col(pal::dim));
+            y += 4;
+            note(L"Never sent: the name or address of any machine, user names, processes, files, or anything you type.",
+                 col(pal::text));
+        }
+        R done{box.r() - 28 - 110, box.b() - 24 - 36, 110, 36};
+        if (can) {
+            if (button({x0, done.y, 196, 36}, L"See what has been sent")) post(new UiReq{REQ_OPEN_USAGE_LOG});
+            static const bool hasPrivacy = !telemetry::privacyUrl().empty();
+            if (hasPrivacy && button({x0 + 206, done.y, 150, 36}, L"Privacy details")) post(new UiReq{REQ_OPEN_PRIVACY});
+        }
         if (button(done, L"Done", 1) || enter || esc) g_modal.kind = M_NONE;
         return;
     }
@@ -2324,7 +2422,10 @@ static void header(Host& h, double now) {
         rfill(chip, 7, col(hov ? 0x161B28 : pal::panel));
         rstroke(chip, 7, col(hov ? 0x33405C : pal::border));
         text(chip.x + w * 0.5f, chip.y + 4, F_SMALL, col(hov ? pal::text : pal::dim), s, 1);
-        if (clicked(chip)) g_modal.kind = M_SETTINGS;
+        if (clicked(chip)) {
+            g_modal.kind = M_SETTINGS;
+            telemetry::used(telemetry::Use::Settings);
+        }
         xr = chip.x - 10;
     }
     // HDR chip
@@ -2698,6 +2799,8 @@ static void listPane(Node& n, Host& h, float dt) {
 
     float hy = r.y + 38;
     if (r.h < 80) return;
+    if (cur == P_FILES) telemetry::used(telemetry::Use::FilesView);
+    else if (cur == P_HEALTH) telemetry::used(telemetry::Use::HealthView);
     if (cur == P_FILES) filesView(h, r, hy, dt);
     else if (cur == P_HEALTH) healthView(h, r, hy, dt);
     else procsView(h, r, hy, dt);
@@ -2864,6 +2967,7 @@ static void coresPane(const PaneCtx& c, const R& r) {
     R hm = panel(r, L"LOGICAL PROCESSORS", pal::cpu, L"", L"",
                  fmt(L"%u cores   \x00B7   %u threads   \x00B7   busiest %.0f%%", h.cores, h.logical, peak));
     paneGrip(P_CORES, r);
+    if (g_coresView == 1) telemetry::used(telemetry::Use::HeatMap);
     if (g_coresView == 1) coreHeat(h, hm, c.window, c.tR);
     else coreTiles(h, hm, c.window, c.tR, c.f.cores);
 }
@@ -3190,18 +3294,26 @@ static void drawFrame(double now, float dt) {
             switch (kind) {
                 case C_TOGGLE_PANE:
                     if (arg > P_MACHINES && arg < P_COUNT) {
-                        if (leafOf(arg)) hidePane(arg);
-                        else showPane(arg);
+                        if (leafOf(arg)) {
+                            hidePane(arg);
+                            telemetry::used(telemetry::Use::PaneHidden);
+                        } else {
+                            showPane(arg);
+                        }
                     }
                     break;
                 case C_RESET_LAYOUT:
                     g_root = defaultLayout();
                     g_machinesW = 252;
                     g_layoutRev++;
+                    telemetry::used(telemetry::Use::LayoutReset);
                     break;
                 case C_CORES_VIEW: g_coresView = arg ? 1 : 0; break;
                 case C_SETTINGS:
-                    if (g_modal.kind == M_NONE) g_modal.kind = M_SETTINGS;
+                    if (g_modal.kind == M_NONE) {
+                        g_modal.kind = M_SETTINGS;
+                        telemetry::used(telemetry::Use::Settings);
+                    }
                     break;
                 case C_SHOW_HEALTH: {
                     if (!leafOf(P_HEALTH)) showPane(P_HEALTH);
@@ -3245,7 +3357,10 @@ static void drawFrame(double now, float dt) {
 
     // Place the panes. A drag in progress is followed first, so the frame shows where things are now.
     updateDrag(modalOpen);
-    const R area{12, 62, G.W - 24, G.H - 62 - 12};
+    // Until detailed usage statistics have been answered, a bar along the bottom asks, once.
+    const bool askUsage = telemetry::undecided() && G.W >= 700;
+    const float askH = askUsage ? 58.f : 0.f;
+    const R area{12, 62, G.W - 24, G.H - 62 - 12 - askH};
     const bool roomForPanes = area.w >= 200 && area.h >= 150;
     if (roomForPanes) place(*g_root, area);
     std::vector<Node*> leaves;
@@ -3261,7 +3376,7 @@ static void drawFrame(double now, float dt) {
     auto mix = [&](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
     mix(g_hosts.size()); mix(g_sel); mix(G.theme); mix(G.pw); mix(G.ph); mix(g_windowIdx); mix(g_rateIdx);
     mix(g_sortCol); mix(g_sortDesc); mix(g_showStats); mix(static_cast<uint64_t>(now * 4.0));
-    mix(g_modal.kind); mix(g_layoutRev); mix(g_coresView); mix(g_chipLevel); mix(g_drag.kind);
+    mix(g_modal.kind); mix(g_layoutRev); mix(g_coresView); mix(g_chipLevel); mix(g_drag.kind); mix(askUsage);
     for (float v : g_scroll) {
         uint32_t scrollBits;
         memcpy(&scrollBits, &v, 4);
@@ -3336,6 +3451,23 @@ static void drawFrame(double now, float dt) {
                 rstroke(tag, 7, acc(pal::cpu, 0.6f, 0.2f));
                 text(tag.x + 10, tag.y + 3, F_BODY, col(pal::text), label);
             }
+        }
+        if (askUsage) {
+            g_block = modalOpen || g_drag.kind != 0;
+            const R bar{12, G.H - 12 - 48, G.W - 24, 48};
+            rfill(bar, 12, col(pal::panel));
+            rstroke(bar, 12, acc(pal::cpu, 0.45f, 0.15f));
+            const R details{bar.r() - 12 - 132, bar.y + 8, 132, 32};
+            const R no{details.x - 8 - 100, bar.y + 8, 100, 32};
+            const R yes{no.x - 8 - 186, bar.y + 8, 186, 32};
+            const float tw = yes.x - 14 - (bar.x + 16);
+            text(bar.x + 16, bar.y + 6, F_BOLD, col(pal::text), fit(F_BOLD, L"Share detailed usage to help improve Farsight?", tw));
+            text(bar.x + 16, bar.y + 26, F_SMALL, col(pal::dim),
+                 fit(F_SMALL, L"Installs are already counted anonymously (version and Windows version only). This adds which "
+                              L"features you use. Never machine names, addresses, processes or files.", tw));
+            if (button(yes, L"Share detailed usage", 1)) telemetry::setDetailed(true, "banner", usageExtras());
+            if (button(no, L"No thanks")) telemetry::setDetailed(false, "banner", {});
+            if (button(details, L"What's collected")) g_modal.kind = M_USAGE;
         }
         drawTips();
         g_block = false;
@@ -3465,6 +3597,47 @@ static void probe(const wchar_t* path) {
     }
 }
 
+// Usage statistics, from the render thread so they see the UI's own state: the
+// start-up event once the display has been looked at, then a check every minute
+// for the daily ping and the daily summary. Also runs while the window is minimised.
+static void usageTick(double now, double start) {
+    static bool launched = false;
+    static double next = 0;
+    if (!telemetry::available()) return;
+    if (!launched) {
+        if (now - start < 2.0) return;
+        launched = true;
+        next = now + 60;
+        std::lock_guard<std::mutex> lk(g_mu);
+        telemetry::launched(g_demo ? "demo" : "normal", usageExtras());
+        return;
+    }
+    if (now < next) return;
+    next = now + 60;
+    int remote = 0, online = 0, ssh = 0, winrm = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& h : g_hosts) {
+            if (h->local) continue;
+            remote++;
+            if (h->state != HostState::Online) continue;
+            online++;
+            const Transport via = h->active.load();
+            ssh += via == Transport::Ssh;
+            winrm += via == Transport::WinRm;
+        }
+    }
+    if (g_demo) ssh = winrm = 0;   // the invented machines connect over nothing
+    if (ssh) telemetry::used(telemetry::Use::SshSession);
+    if (winrm) telemetry::used(telemetry::Use::WinRmSession);
+    telemetry::tick(telemetry::Props()
+                        .b("demo", g_demo)
+                        .n("machines", remote)
+                        .n("machines_online", online)
+                        .n("ssh_sessions", ssh)
+                        .n("winrm_sessions", winrm));
+}
+
 static void renderThread() {
     SetThreadDescription(GetCurrentThread(), L"render");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -3488,6 +3661,7 @@ static void renderThread() {
     int fpsN = 0;
     bool probed = false;
     while (!g_quit) {
+        usageTick(nowSec(), start);
         if (IsIconic(g_hwnd)) { Sleep(50); continue; }
         resizeIfNeeded();
         if (g_checkHdr.exchange(false)) detectHdr();
@@ -3829,15 +4003,19 @@ static void handleReq(HWND hwnd, UiReq* r) {
         Host* h = addHost(req->name, false);
         g_selReq = h->id;
         saveHosts();
+        telemetry::used(telemetry::Use::MachineAdded);
     } else if (req->kind == REQ_REMOVE) {
         removeHost(req->hostId);
         if (!req->computer.empty()) DeleteFileW(credFile(req->computer).c_str());
         saveHosts();
+        telemetry::used(telemetry::Use::MachineRemoved);
     } else if (req->kind == REQ_COPY_SSH) {
         std::wstring key = publicKey(hwnd);
         g_copied = (!key.empty() && setClipboard(hwnd, setupCommand(key))) ? 1 : -1;
+        telemetry::used(telemetry::Use::SetupSsh);
     } else if (req->kind == REQ_COPY_WINRM) {
         g_copied = setClipboard(hwnd, winrmSetupCommand()) ? 2 : -1;
+        telemetry::used(telemetry::Use::SetupWinRm);
     } else if (req->kind == REQ_ELEVATE) {
         // Start a second copy as administrator (Windows asks first); this one
         // closes only once that has been agreed to.
@@ -3849,13 +4027,30 @@ static void handleReq(HWND hwnd, UiReq* r) {
         sei.lpFile = exe;
         sei.lpParameters = g_demo ? L"--demo" : nullptr;
         sei.nShow = SW_SHOWNORMAL;
-        if (ShellExecuteExW(&sei)) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        if (ShellExecuteExW(&sei)) {
+            telemetry::used(telemetry::Use::Elevate);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
     } else if (req->kind == REQ_PURGE) {
         std::lock_guard<std::mutex> lk(g_mu);
         if (Host* h = hostById(req->hostId)) h->purgeStandby();
+        telemetry::used(telemetry::Use::ClearStandby);
     } else if (req->kind == REQ_OPEN_FOLDER) {
         const std::wstring f = settingsFile();
         ShellExecuteW(hwnd, L"open", f.substr(0, f.find_last_of(L"\\/")).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (req->kind == REQ_OPEN_USAGE_LOG) {
+        // Everything sent so far, in Notepad. An empty file says nothing has been.
+        if (g_background) return;   // an automated run never opens a window on the desktop
+        const std::wstring f = telemetry::logFile();
+        if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            HANDLE made = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+            if (made != INVALID_HANDLE_VALUE) CloseHandle(made);
+        }
+        ShellExecuteW(hwnd, L"open", L"notepad.exe", (L"\"" + f + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    } else if (req->kind == REQ_OPEN_PRIVACY) {
+        if (g_background) return;
+        const std::wstring url = telemetry::privacyUrl();
+        if (!url.empty()) ShellExecuteW(hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (req->kind == REQ_PANE_MENU) {
         if (g_background) return;   // an automated run never puts a menu on the desktop
         enum { CMD_GRAPHS = 1, CMD_HEAT, CMD_HIDE, CMD_RESET, CMD_SETTINGS, CMD_SHOW = 100 };
@@ -3934,8 +4129,10 @@ static void handleReq(HWND hwnd, UiReq* r) {
             withHost([](Host& h) { h.reconnect(); });
         } else if (cmd == CMD_SETUP) {
             copySetupCommand(hwnd);
+            telemetry::used(telemetry::Use::SetupSsh);
         } else if (cmd == CMD_SETUP_WINRM) {
             copyWinRmSetupCommand(hwnd);
+            telemetry::used(telemetry::Use::SetupWinRm);
         } else if (cmd == CMD_TRUST) {
             if (trustForWinRm(hwnd, req->computer)) withHost([](Host& h) { h.reconnect(); });
         }
@@ -3951,6 +4148,7 @@ static void handleReq(HWND hwnd, UiReq* r) {
         if (MessageBoxW(hwnd, q.c_str(), L"Farsight", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
         std::lock_guard<std::mutex> lk(g_mu);
         if (Host* h = hostById(req->hostId)) h->kill(req->pid);
+        telemetry::used(telemetry::Use::EndProcess);
     }
 }
 
@@ -4165,6 +4363,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         for (auto& t : loadHostList()) addHost(t, false);
         saveHosts();
     }
+    telemetry::init(appDir(), narrow(kVersion).c_str(),
+                    background || GetEnvironmentVariableW(L"FARSIGHT_PROBE", nullptr, 0) != 0);
 
     if (background) {
         // Automated runs: come up behind everything and never take focus.
@@ -4197,6 +4397,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         hosts = std::move(g_hosts);
         g_hosts.clear();
     }
+    int remote = 0;
+    for (auto& h : hosts) remote += !h->local;
+    telemetry::shutdown(telemetry::Props().b("demo", g_demo).n("machines", remote));
     for (auto& h : hosts) h->stop();
     return 0;
 }
