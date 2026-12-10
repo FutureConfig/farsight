@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #include "collector.h"
 #include "health.h"
@@ -363,9 +364,17 @@ static int whoDump() {
                sl.clock > p.started ? sl.clock - p.started : 0, p.user.c_str(), p.command.c_str());
         if (!services.empty()) printf("         services=%.200s\n", services.c_str());
     }
-    Sleep(1500);
+    // As an administrator the trace needs a few seconds before its first window closes: wait for
+    // traffic to show, and take the per-process totals of the same moment to set beside it.
     proto::Net net;
-    c.sampleNet(net);
+    for (int round = 0; round < 8; round++) {
+        Sleep(1000);
+        c.sampleSlow(sl);
+        c.sampleNet(net);
+        bool any = false;
+        for (auto& k : net.conns) any = any || k.rxBps + k.txBps > 0;
+        if (!net.rates || (any && round >= 2)) break;
+    }
     static const char* states[4] = {"listen", "open", "opening", "closing"};
     size_t listen = 0, open = 0, udp = 0;
     for (auto& k : net.conns) {
@@ -379,6 +388,15 @@ static int whoDump() {
         printf("  %s%s %-7s pid %6u  %s:%u  ->  %s:%u  rx=%.0f tx=%.0f\n", k.udp ? "udp" : "tcp", k.v6 ? "6" : "4",
                states[k.state & 3], k.pid, addrText(k.local, k.v6 != 0).c_str(), k.localPort, addrText(k.remote, k.v6 != 0).c_str(),
                k.remotePort, k.rxBps, k.txBps);
+    if (net.rates) {
+        // Each busy process: what the trace credits it with, and what its rows above add up to.
+        std::unordered_map<uint32_t, double> byPid;
+        for (auto& k : net.conns) byPid[k.pid] += k.rxBps + k.txBps;
+        printf("\nper process: traffic in all, and over the rows above\n");
+        for (auto& p : sl.procs)
+            if (p.netBps >= 1024 || byPid[p.pid] >= 1024)
+                printf("  %6u %-28s net=%.0f rows=%.0f\n", p.pid, p.name.c_str(), p.netBps, byPid[p.pid]);
+    }
     return 0;
 }
 

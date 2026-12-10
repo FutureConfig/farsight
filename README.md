@@ -439,13 +439,13 @@ Farsight is young. What has been exercised on real hardware:
   service names, command lines, accounts and start times, video memory per
   process, disk response time, hard faults, and the driver, BIOS and device
   rows of the Health view.
+- On the same PC, as an administrator: traffic per connection. Each
+  connection's figure landed on the right row and matched its process's Net
+  figure, and over two downloads of known size the trace counted the bytes to
+  within half a percent (the difference is encryption and headers).
 
 What has not, yet:
 
-- **Traffic per connection.** The addresses and ports are read from the same
-  trace events as the per-process totals, at the offsets Microsoft documents,
-  but no elevated run has been looked at yet. If a busy connection shows no
-  rate while the Net column shows its process working, that is the bug.
 - **The new readings over SSH and WinRM**, and a device with a problem code:
   those have only been drawn from invented machines.
 
