@@ -862,7 +862,7 @@ static void drawTips() {
     if (g_pass != 1) return;
     Dyn dyn;
     for (auto& t : g_tips) {
-        rfill(t.box, 6, col(0x05060A, 0.94f));
+        rfill(t.box, 6, col(0x05060A));   // opaque: these sit over rows of text
         rstroke(t.box, 6, col(pal::border));
         float y = t.box.y + 4;
         for (auto& l : t.lines) {
@@ -1227,7 +1227,14 @@ static int g_rateIdx = 2;                    // 2 / 5 / 10 / 20 Hz
 static const int kRates[] = {500, 200, 100, 50};
 static int g_sortCol = 2;
 static bool g_sortDesc = true;
-static int g_coresView = 0;                  // logical processors: 0 = a graph each, 1 = heat map
+static int g_fileSort = -1;                  // files: -1 = busiest lately first, else 0 file, 1 process, 2 read, 3 write, 4 both
+// Connections: [0] the connections, [1] the listening ports. -1 = the usual order
+// (busiest first, or by port), else a column of that table.
+static int g_connMode = 0;
+static int g_connSort[2] = {-1, -1};
+static bool g_connDesc[2] = {true, false};
+static bool g_fileDesc = true;
+static int g_coresView = 0;                 // logical processors: 0 = a graph each, 1 = heat map
 static int g_chipLevel = 2;                  // health chips on the panels: 0 none, 1 warnings only, 2 notes as well
 static bool g_showStats = false;
 
@@ -1237,11 +1244,15 @@ static bool g_showStats = false;
 // (or several list views as tabs). Dragging a pane by its heading moves it,
 // dragging the gap between two neighbours resizes them, and everything keeps
 // its share of the window when the window changes size.
-enum Pane { P_MACHINES, P_CPU, P_CORES, P_MEMORY, P_GPU, P_DISK, P_NET, P_PROCS, P_FILES, P_HEALTH, P_COUNT };
+enum Pane { P_MACHINES, P_CPU, P_CORES, P_MEMORY, P_GPU, P_DISK, P_NET, P_PROCS, P_FILES, P_CONNS, P_HEALTH, P_COUNT };
 static const wchar_t* kPaneName[P_COUNT] = {L"Machines", L"CPU", L"Logical processors", L"Memory", L"GPU",
-                                            L"Disks", L"Network", L"Processes", L"Files", L"Health"};
-static const char* kPaneKey[P_COUNT] = {"machines", "cpu", "cores", "memory", "gpu", "disk", "net", "procs", "files", "health"};
+                                            L"Disks", L"Network", L"Processes", L"Files", L"Connections", L"Health"};
+static const char* kPaneKey[P_COUNT] = {"machines", "cpu", "cores", "memory", "gpu", "disk", "net",
+                                        "procs", "files", "conns", "health"};
 static bool isList(int pane) { return pane >= P_PROCS; }
+// Saved arrangements carry this, so a view added since is put on show once
+// instead of being taken for one the user had hidden. 2: Connections.
+constexpr int kLayoutVersion = 2;
 
 static float g_scroll[P_COUNT] = {}, g_scrollTarget[P_COUNT] = {};
 static void resetScroll() {
@@ -1289,7 +1300,7 @@ static std::unique_ptr<Node> defaultLayout() {
     std::vector<std::unique_ptr<Node>> cols;
     cols.push_back(leafNode({P_MACHINES}));
     cols.push_back(splitNode(true, 0.6f, std::move(graphs)));
-    cols.push_back(leafNode({P_PROCS, P_FILES, P_HEALTH}, 0.4f));
+    cols.push_back(leafNode({P_PROCS, P_FILES, P_CONNS, P_HEALTH}, 0.4f));
     return splitNode(false, 1, std::move(cols));
 }
 
@@ -1821,7 +1832,7 @@ static uint64_t gkey(const Host& h, int slot, int variant = 0) {
 // entirely in the per-frame pass, so it sits above the graphs, which keep
 // running dimmed underneath.
 enum { M_NONE, M_ADD, M_REMOVE, M_PURGE, M_SETTINGS, M_USAGE };
-constexpr wchar_t kVersion[] = L"0.3.0";
+constexpr wchar_t kVersion[] = L"0.4.0";
 
 static bool isElevated() {
     static const bool yes = [] {
@@ -2057,7 +2068,7 @@ static void modal(double now) {
     }
 
     if (g_modal.kind == M_SETTINGS) {
-        const float bh = std::min(596.f, G.H - 24);
+        const float bh = std::min(632.f, G.H - 24);   // room for two rows of panes
         R box{(G.W - 640) * 0.5f, (G.H - bh) * 0.5f, 640, bh};
         rfill(box, 14, col(0x0F131B));
         rstroke(box, 14, col(0x2A3550));
@@ -2554,11 +2565,56 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
     const float procW = r.w < 440 ? 0.f : std::clamp(r.w * 0.24f, 96.f, 170.f);
     const float fileW = r.w - 24 - readW - writeW - procW - 8;
     const float x0 = r.x + 12, xProc = x0 + fileW, xRead = xProc + procW, xWrite = xRead + readW, xEnd = xWrite + writeW;
-    text(x0 + 6, hy + 3, F_SMALL, col(pal::faint), L"File");
-    if (procW > 0) text(xProc + 6, hy + 3, F_SMALL, col(pal::faint), L"Process");
-    if (!merged) text(xWrite - 8, hy + 3, F_SMALL, col(pal::faint), L"Read", 2);
-    text(xEnd - 8, hy + 3, F_SMALL, col(pal::faint), merged ? L"Rate" : L"Write", 2);
+    // A heading sorts by its column: once for the usual direction, again for
+    // the other, and a third time to go back to the busiest files first.
+    auto heading = [&](int column, const wchar_t* name, float x, float w, bool right) {
+        if (w <= 0) return;
+        R hc{x, hy, w, 22};
+        const bool act = g_fileSort == column;
+        std::wstring label = name;
+        if (act) label += g_fileDesc ? L" \x25BE" : L" \x25B4";
+        D2D1_COLOR_F c = act ? col(pal::text) : hover(hc) ? col(pal::text, 0.8f) : col(pal::faint);
+        if (right) text(hc.r() - 8, hy + 3, F_SMALL, c, label, 2);
+        else text(hc.x + 6, hy + 3, F_SMALL, c, label);
+        if (!clicked(hc)) return;
+        const bool usual = column >= 2;   // rates start with the largest, names with A
+        if (!act) { g_fileSort = column; g_fileDesc = usual; }
+        else if (g_fileDesc == usual) g_fileDesc = !usual;
+        else { g_fileSort = -1; g_fileDesc = true; }
+        g_scrollTarget[P_FILES] = 0;
+    };
+    heading(0, L"File", x0, fileW, false);
+    heading(1, L"Process", xProc, procW, false);
+    if (!merged) heading(2, L"Read", xRead, readW, true);
+    heading(merged ? 4 : 3, merged ? L"Rate" : L"Write", xWrite, writeW, true);
     fill({r.x + 12, hy + 23, r.w - 24, 1}, col(pal::border));
+
+    // The machine's own order is by recent activity; a chosen column is sorted
+    // on top of that, so equal rows (the idle ones above all) keep it.
+    static struct { int host = 0; uint64_t seq = ~0ull; int col = -1; bool desc = false; std::vector<uint32_t> order; } sorted;
+    const bool byColumn = g_fileSort >= 0;
+    if (byColumn && (sorted.host != h.id || sorted.seq != h.procSeq || sorted.col != g_fileSort || sorted.desc != g_fileDesc ||
+                     sorted.order.size() != h.files.size())) {
+        sorted.host = h.id; sorted.seq = h.procSeq; sorted.col = g_fileSort; sorted.desc = g_fileDesc;
+        sorted.order.resize(h.files.size());
+        for (uint32_t i = 0; i < sorted.order.size(); i++) sorted.order[i] = i;
+        const int c = g_fileSort;
+        const bool d = g_fileDesc;
+        auto words = [](const std::wstring& a, const std::wstring& b) {
+            return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+        };
+        std::stable_sort(sorted.order.begin(), sorted.order.end(), [&](uint32_t a, uint32_t b) {
+            const FileRow &x = h.files[d ? b : a], &y = h.files[d ? a : b];
+            switch (c) {
+                case 0: return words(x.file, y.file);
+                case 1: return words(x.proc, y.proc);
+                case 2: return x.read < y.read;
+                case 3: return x.write < y.write;
+                default: return x.read + x.write < y.read + y.write;
+            }
+        });
+    }
+    auto fileAt = [&](size_t k) -> const FileRow& { return h.files[byColumn ? sorted.order[k] : k]; };
 
     const float rowH = 23;
     R body{r.x + 6, hy + 26, r.w - 12, r.b() - (hy + 26) - 8};
@@ -2575,7 +2631,7 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
     for (size_t k = first; k < h.files.size(); k++) {
         float y = body.y + k * rowH - g_scroll[P_FILES];
         if (y > body.b()) break;
-        const FileRow& f = h.files[k];
+        const FileRow& f = fileAt(k);
         R row{body.x, y, body.w, rowH};
         bool hov = hover(row) && hover(body);
         bool live = f.read + f.write > 0;   // a row lingers, dimmed, for a few seconds after its last transfer
@@ -2748,15 +2804,24 @@ static R healthChip(Host& h, const R& g, int group, int index = -1, float maxFra
     return chip;
 }
 
-static void procsView(Host& h, const R& r, float hy, float dt);
+// One live figure in a graph's top right corner, under the health chip when there is one.
+static void cornerNote(const R& g, const R& chip, const std::wstring& s, uint32_t color) {
+    if (g.w < 150 || g.h < 60) return;
+    Dyn dyn;
+    text(g.r() - 6, g.y + 2 + (chip.w > 0 ? chip.h + 5 : 0), F_SMALL, color == pal::faint ? col(pal::faint) : acc(color, 1.f, 0.15f),
+         fit(F_SMALL, s, g.w - 80), 2);
+}
 
-// Processes, Files and Health. Each can have a pane to itself, or several can
-// share one, in which case their titles are the tabs.
+static void procsView(Host& h, const R& r, float hy, float dt);
+static void connsView(Host& h, const R& r, float hy, float dt);
+
+// Processes, Files, Connections and Health. Each can have a pane to itself, or
+// several can share one, in which case their titles are the tabs.
 static void listPane(Node& n, Host& h, float dt) {
     const R& r = n.r;
     rfill(r, 12, col(pal::panel));
     rstroke(r, 12, col(pal::border));
-    static const wchar_t* titles[3] = {L"PROCESSES", L"FILES", L"HEALTH"};
+    static const wchar_t* titles[P_COUNT - P_PROCS] = {L"PROCESSES", L"FILES", L"CONNECTIONS", L"HEALTH"};
     const int cur = n.panes[n.active];
     const bool tabs = n.panes.size() > 1;
 
@@ -2792,6 +2857,7 @@ static void listPane(Node& n, Host& h, float dt) {
     std::wstring stats = cur == P_PROCS
                              ? fmt(L"%zu processes  \x00B7  %u threads  \x00B7  %u handles", h.procs.size(), h.nthreads, h.nhandles)
                              : cur == P_FILES ? std::wstring(L"what the disks are reading and writing")
+                             : cur == P_CONNS ? std::wstring(L"connections and listening ports")
                                               : std::wstring(L"links, error counters, drives, settings");
     text(tx - 6, r.y + 12, F_SMALL, col(pal::dim), fit(F_SMALL, stats, r.r() - 16 - (tx - 6)));
     clipPop();
@@ -2801,35 +2867,88 @@ static void listPane(Node& n, Host& h, float dt) {
     if (r.h < 80) return;
     if (cur == P_FILES) telemetry::used(telemetry::Use::FilesView);
     else if (cur == P_HEALTH) telemetry::used(telemetry::Use::HealthView);
+    else if (cur == P_CONNS) telemetry::used(telemetry::Use::ConnectionsView);
     if (cur == P_FILES) filesView(h, r, hy, dt);
     else if (cur == P_HEALTH) healthView(h, r, hy, dt);
+    else if (cur == P_CONNS) connsView(h, r, hy, dt);
     else procsView(h, r, hy, dt);
 }
 
-static void procsView(Host& h, const R& r, float hy, float dt) {
-    // Columns give way as the pane narrows, least useful first.
-    struct Col { const wchar_t* name; float w; };
-    const bool showNet = h.ioTrace == 0;   // per-process traffic comes from the same trace as the files view
-    const Col cols[7] = {{L"Name", 0},
-                         {L"PID", r.w >= (showNet ? 520.f : 450.f) ? 54.f : 0.f},
-                         {L"CPU", 52},
-                         {L"Memory", r.w >= 250 ? 74.f : 0.f},
-                         {L"GPU", r.w >= 330 ? 48.f : 0.f},
-                         {L"I/O", r.w >= 440 ? 76.f : 0.f},
-                         {L"Net", showNet && r.w >= 390 ? 76.f : 0.f}};
-    float fixed = 0;
-    for (int i = 1; i < 7; i++) fixed += cols[i].w;
-    float nameW = r.w - 24 - fixed - 8;
-    float cx[8];
-    cx[0] = r.x + 12;
-    cx[1] = cx[0] + nameW;
-    for (int i = 1; i < 7; i++) cx[i + 1] = cx[i] + cols[i].w;
+static std::wstring agoStr(uint64_t seconds) {
+    const uint64_t m = seconds / 60, hrs = m / 60, d = hrs / 24;
+    if (d) return fmt(L"%llud %lluh ago", d, hrs % 24);
+    if (hrs) return fmt(L"%lluh %llum ago", hrs, m % 60);
+    if (m) return fmt(L"%llu min ago", m);
+    return fmt(L"%llu s ago", seconds);
+}
 
-    for (int i = 0; i < 7; i++) {
-        if (i && cols[i].w == 0) continue;
-        R hc{cx[i], hy, i == 0 ? nameW : cols[i].w, 22};
+// Who a process is, as tooltip lines: the account, when it started and what
+// started it; the command line; the services it hosts.
+static void describeProc(Host& h, uint32_t pid, std::vector<TipLine>& lines, bool services = true) {
+    auto it = h.procInfo.find(pid);
+    if (it == h.procInfo.end()) return;
+    const ProcInfo& info = it->second;
+    std::wstring who = info.user;
+    auto add = [&](const std::wstring& s) { who += (who.empty() ? L"" : L"   \x00B7   ") + s; };
+    if (info.started && h.agentClock >= info.started) add(L"started " + agoStr(h.agentClock - info.started));
+    if (info.parent) {
+        // The number of the process that started it outlives that process, and can be handed to another.
+        auto parent = h.procInfo.find(info.parent);
+        if (parent != h.procInfo.end() && parent->second.started <= info.started)
+            for (auto& p : h.procs)
+                if (p.pid == info.parent) { add(L"started by " + p.name + fmt(L" (%u)", p.pid)); break; }
+    }
+    if (!who.empty()) lines.push_back({pal::dim, who});
+    if (!info.command.empty()) {
+        const float wrap = std::min(620.f, G.W - 80);
+        std::vector<std::wstring> cmd = wrapText(F_SMALL, info.command, wrap);
+        const bool more = cmd.size() > 3;
+        if (more) { cmd.resize(3); cmd.back() += L" \x2026"; }
+        for (auto& l : cmd) lines.push_back({pal::text, fit(F_SMALL, l, wrap + 20)});
+    }
+    if (services && !info.services.empty()) {
+        const size_t most = 8;
+        for (size_t i = 0; i < info.services.size() && i < most; i++)
+            lines.push_back({pal::cpu, info.services[i].second.empty() || info.services[i].second == info.services[i].first
+                                           ? info.services[i].first
+                                           : info.services[i].first + L"   \x2013   " + info.services[i].second});
+        if (info.services.size() > most) lines.push_back({pal::dim, fmt(L"and %zu more services", info.services.size() - most)});
+    }
+}
+
+static void procsView(Host& h, const R& r, float hy, float dt) {
+    // The numbers are what settings.ini remembers the sort column by.
+    enum { K_NAME, K_PID, K_CPU, K_MEM, K_GPU, K_IO, K_NET, K_VRAM, K_N };
+    static const wchar_t* names[K_N] = {L"Name", L"PID", L"CPU", L"Memory", L"GPU", L"I/O", L"Net", L"VRAM"};
+    static const float widths[K_N] = {0, 54, 52, 74, 48, 76, 76, 72};
+    static const int across[K_N] = {K_NAME, K_PID, K_CPU, K_MEM, K_GPU, K_VRAM, K_IO, K_NET};   // left to right
+    const bool showNet = h.ioTrace == 0;   // per-process traffic comes from the same trace as the files view
+    const bool showVram = !h.gpus.empty();
+    // Columns are let in while the name still has room to be read, the most
+    // useful first. Whatever is left out is in the row's tooltip.
+    float w[K_N] = {};
+    float room = r.w - 24 - 8 - 128;
+    w[K_CPU] = widths[K_CPU];
+    room -= w[K_CPU];
+    for (int k : {K_MEM, K_GPU, K_VRAM, K_NET, K_IO, K_PID}) {
+        if ((k == K_NET && !showNet) || (k == K_VRAM && !showVram) || widths[k] > room) continue;
+        w[k] = widths[k];
+        room -= w[k];
+    }
+    const float nameW = room + 128;
+    w[K_NAME] = nameW;
+    float cx[K_N];
+    {
+        float at = r.x + 12;
+        for (int k : across) { cx[k] = at; at += w[k]; }
+    }
+    auto right = [&](int k) { return cx[k] + w[k]; };
+
+    for (int i : across) {
+        if (w[i] == 0) continue;
+        R hc{cx[i], hy, w[i], 22};
         bool act = g_sortCol == i;
-        std::wstring label = cols[i].name;
+        std::wstring label = names[i];
         if (act) label += g_sortDesc ? L" \x25BE" : L" \x25B4";
         D2D1_COLOR_F c = act ? col(pal::text) : hover(hc) ? col(pal::text, 0.8f) : col(pal::faint);
         if (i == 0) text(hc.x + 6, hy + 3, F_SMALL, c, label);
@@ -2858,6 +2977,7 @@ static void procsView(Host& h, const R& r, float hy, float dt) {
                 case 4: if (x.gpu != y.gpu) return x.gpu < y.gpu; break;
                 case 5: if (x.io != y.io) return x.io < y.io; break;
                 case 6: if (x.net != y.net) return x.net < y.net; break;
+                case 7: if (x.gpuMem != y.gpuMem) return x.gpuMem < y.gpuMem; break;
             }
             return c == 1 ? x.pid < y.pid : p[a].pid < p[b].pid;
         });
@@ -2866,44 +2986,354 @@ static void procsView(Host& h, const R& r, float hy, float dt) {
     const float rowH = 23;
     R body{r.x + 6, hy + 26, r.w - 12, r.b() - (hy + 26) - 8};
     size_t first = tableScroll(P_PROCS, body, g_order.order.size(), rowH, dt);
-    // The table is painted in the static layer; the per-frame pass only needs
-    // to walk the rows when there is a click to hit-test.
-    if (g_pass == 1 && in.clicks.empty()) return;
+    // The table is painted in the static layer; the per-frame pass only has
+    // the row under the pointer to deal with: its tooltip, and a right-click.
+    // The tooltip waits a moment, so that crossing the list does not set it off.
+    static struct { int host = -1; uint32_t pid = 0; double since = 0; } rest;
+    if (g_pass == 1 && !hover(body)) { rest.pid = 0; return; }
 
     clipPush(body);
     double ram = h.ramTotal ? double(h.ramTotal) : 1.0;
+    double vram = 1.0;
+    for (auto& g : h.gpus) vram = std::max(vram, double(g.dedicatedTotal));
     for (size_t k = first; k < g_order.order.size(); k++) {
         float y = body.y + k * rowH - g_scroll[P_PROCS];
         if (y > body.b()) break;
         const ProcRow& p = h.procs[g_order.order[k]];
         R row{body.x, y, body.w, rowH};
         bool hov = hover(row) && hover(body);
+        if (g_pass == 1 && !hov) continue;
         if (hov) rfill({row.x, row.y + 1, row.w, row.h - 2}, 5, col(0x171C28));
 
         auto heat = [&](int ci, float f, uint32_t color) {
             f = std::clamp(f, 0.f, 1.f);
-            if (f < 0.004f || cols[ci].w == 0) return;
-            rfill({cx[ci] + 3, y + 3, cols[ci].w - 6, rowH - 6}, 4, acc(color, 0.025f + 0.20f * f, f * 0.4f));
+            if (f < 0.004f || w[ci] == 0) return;
+            rfill({cx[ci] + 3, y + 3, w[ci] - 6, rowH - 6}, 4, acc(color, 0.025f + 0.20f * f, f * 0.4f));
         };
-        heat(2, p.cpu / 50.f, pal::cpu);
-        heat(3, float(p.mem / ram) * 4.f, pal::mem);
-        heat(4, p.gpu / 60.f, pal::gpu);
-        heat(5, rateHeat(p.io), pal::diskR);
-        heat(6, rateHeat(p.net), pal::netRx);
+        heat(K_CPU, p.cpu / 50.f, pal::cpu);
+        heat(K_MEM, float(p.mem / ram) * 4.f, pal::mem);
+        heat(K_GPU, p.gpu / 60.f, pal::gpu);
+        heat(K_VRAM, float(p.gpuMem / vram) * 1.5f, pal::gpu);
+        heat(K_IO, rateHeat(p.io), pal::diskR);
+        heat(K_NET, rateHeat(p.net), pal::netRx);
 
-        text(cx[0] + 6, y + 3, F_BODY, col(pal::text, hov ? 1.f : 0.92f), fit(F_BODY, p.name, nameW - 14));
-        if (cols[1].w > 0) text(cx[2] - 8, y + 3, F_BODY, col(pal::faint), fmt(L"%u", p.pid), 2);
-        text(cx[3] - 8, y + 3, F_BODY, col(p.cpu >= 0.05f ? pal::text : pal::faint), fmt(L"%.1f", p.cpu), 2);
-        if (cols[3].w > 0) text(cx[4] - 8, y + 3, F_BODY, col(pal::text, 0.9f), bytesStr(double(p.mem)), 2);
-        if (cols[4].w > 0) text(cx[5] - 8, y + 3, F_BODY, col(p.gpu >= 0.05f ? pal::text : pal::faint), fmt(L"%.1f", p.gpu), 2);
-        if (cols[5].w > 0 && p.io >= 1024.f) text(cx[6] - 8, y + 3, F_BODY, col(pal::text, 0.85f), rateStr(p.io), 2);
-        if (cols[6].w > 0 && p.net >= 1024.f) text(cx[7] - 8, y + 3, F_BODY, col(pal::text, 0.85f), rateStr(p.net), 2);
+        // The name, and for a service host (most of the svchost.exe rows) what it is hosting.
+        const float avail = nameW - 14;
+        const float used = text(cx[K_NAME] + 6, y + 3, F_BODY, col(pal::text, hov ? 1.f : 0.92f), fit(F_BODY, p.name, avail));
+        if (!p.hosts.empty() && avail - used > 44)
+            text(cx[K_NAME] + 6 + used + 9, y + 5, F_SMALL, col(pal::faint), fit(F_SMALL, p.hosts, avail - used - 9));
+        if (w[K_PID] > 0) text(right(K_PID) - 8, y + 3, F_BODY, col(pal::faint), fmt(L"%u", p.pid), 2);
+        text(right(K_CPU) - 8, y + 3, F_BODY, col(p.cpu >= 0.05f ? pal::text : pal::faint), fmt(L"%.1f", p.cpu), 2);
+        if (w[K_MEM] > 0) text(right(K_MEM) - 8, y + 3, F_BODY, col(pal::text, 0.9f), bytesStr(double(p.mem)), 2);
+        if (w[K_GPU] > 0) text(right(K_GPU) - 8, y + 3, F_BODY, col(p.gpu >= 0.05f ? pal::text : pal::faint), fmt(L"%.1f", p.gpu), 2);
+        if (w[K_VRAM] > 0 && p.gpuMem >= (1u << 20)) text(right(K_VRAM) - 8, y + 3, F_BODY, col(pal::text, 0.85f), bytesStr(double(p.gpuMem)), 2);
+        if (w[K_IO] > 0 && p.io >= 1024.f) text(right(K_IO) - 8, y + 3, F_BODY, col(pal::text, 0.85f), rateStr(p.io), 2);
+        if (w[K_NET] > 0 && p.net >= 1024.f) text(right(K_NET) - 8, y + 3, F_BODY, col(pal::text, 0.85f), rateStr(p.net), 2);
 
         if (hov && clicked(row, 1))
             post(new UiReq{REQ_PROC_MENU, h.id, p.pid, p.name, h.name, h.local});
+        if (hov && g_pass == 1) {
+            const double t = nowSec();
+            if (rest.host != h.id || rest.pid != p.pid) { rest.host = h.id; rest.pid = p.pid; rest.since = t; }
+            if (t - rest.since < 0.35) continue;
+            std::vector<TipLine> lines = {{pal::text, p.name + fmt(L"   \x00B7   PID %u", p.pid)}};
+            describeProc(h, p.pid, lines);
+            // The figures the row has no column for at this width, and the ones it never has.
+            std::wstring more = fmt(L"%u threads   \x00B7   %u handles", p.threads, p.handles);
+            if (p.faults >= 1) more += fmt(L"   \x00B7   %.0f hard faults/s", p.faults);
+            lines.push_back({pal::dim, more});
+            std::wstring hidden;
+            auto add = [&](const std::wstring& s) { hidden += (hidden.empty() ? L"" : L"   \x00B7   ") + s; };
+            if (!w[K_MEM]) add(L"memory " + bytesStr(double(p.mem)));
+            if (!w[K_GPU] && p.gpu >= 0.05f) add(fmt(L"GPU %.1f%%", p.gpu));
+            if (!w[K_VRAM] && p.gpuMem >= (1u << 20)) add(L"video memory " + bytesStr(double(p.gpuMem)));
+            if (!w[K_IO] && p.io >= 1024.f) add(L"I/O " + rateStr(p.io));
+            if (!w[K_NET] && showNet && p.net >= 1024.f) add(L"network " + rateStr(p.net));
+            if (!hidden.empty()) lines.push_back({pal::dim, hidden});
+            // What it has open on the network (the Connections view has the detail).
+            int open = 0;
+            std::vector<uint16_t> ports;
+            for (auto& c : h.conns) {
+                if (c.c.pid != p.pid || c.c.udp) continue;
+                if (c.c.state != proto::CS_LISTEN) open++;
+                else if (std::find(ports.begin(), ports.end(), c.c.localPort) == ports.end()) ports.push_back(c.c.localPort);
+            }
+            if (open || !ports.empty()) {
+                std::sort(ports.begin(), ports.end());
+                std::wstring net = open ? fmt(L"%d connection%s", open, open == 1 ? L"" : L"s") : std::wstring();
+                if (!ports.empty()) {
+                    net += (net.empty() ? L"" : L"   \x00B7   ") + std::wstring(L"listening on ");
+                    for (size_t i = 0; i < ports.size() && i < 6; i++) net += (i ? L", " : L"") + std::to_wstring(ports[i]);
+                    if (ports.size() > 6) net += fmt(L" and %zu more", ports.size() - 6);
+                }
+                lines.push_back({pal::netRx, net});
+            }
+            const bool below = y + rowH + 2 + 8 + 16.f * lines.size() < G.H - 8;
+            floatTip(in.mx, below ? y + rowH + 2 : y - 2, lines, !below);
+        }
     }
     clipPop();
     tableScrollbar(P_PROCS, r, body, g_order.order.size(), rowH);
+}
+
+// ---- connections view: who the machine is talking to, and what it answers on ----
+// Two tables behind one switch. Connections are the TCP connections that are
+// open; Listening is every port a program has bound, TCP and UDP, one row per
+// program and port however many addresses it is bound on.
+static bool isLoopback(const uint8_t* a, bool v6) {
+    if (!v6) return a[0] == 127;
+    for (int i = 0; i < 15; i++)
+        if (a[i]) return false;
+    return a[15] == 1;
+}
+
+static void connsView(Host& h, const R& r, float hy, float dt) {
+    if (!h.haveConns) {
+        if (h.haveHello) text(r.x + r.w * 0.5f, hy + 60, F_SMALL, col(pal::faint), L"Reading\x2026", 1);
+        return;
+    }
+    struct Row {
+        uint32_t pid = 0;
+        std::wstring proc, where, what, local, state, reach;
+        std::wstring hosts;                // a service host's label, as in the process list
+        std::vector<std::wstring> addrs;   // listening: each address it is bound on
+        uint16_t port = 0;
+        uint8_t udp = 0;
+        bool quiet = false;                // stays on this machine: drawn dimmer
+        bool any = false, onlyLocal = true;
+        float rx = 0, tx = 0;
+    };
+    static struct {
+        int host = -1;
+        uint64_t seq = ~0ull;
+        int sort[2] = {-2, -2};
+        bool desc[2] = {};
+        std::vector<Row> rows[2];
+    } built;
+    const int mode = g_connMode;
+    auto words = [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE);
+    };
+    if (built.host != h.id || built.seq != h.connSeq) {
+        built.host = h.id; built.seq = h.connSeq;
+        built.sort[0] = built.sort[1] = -2;
+        built.rows[0].clear();
+        built.rows[1].clear();
+        std::unordered_map<uint64_t, size_t> ports;   // program, protocol and port -> its row
+        static const wchar_t* states[4] = {L"", L"", L"opening", L"closing"};
+        for (const ConnRow& c : h.conns) {
+            const proto::Conn& k = c.c;
+            const std::wstring proc = c.proc.empty() ? fmt(L"PID %u", k.pid) : c.proc;
+            if (!k.udp && k.state != proto::CS_LISTEN) {
+                Row row;
+                row.pid = k.pid; row.proc = proc; row.where = c.remote; row.what = c.service; row.local = c.local;
+                row.port = k.localPort; row.state = states[k.state & 3]; row.rx = k.rxBps; row.tx = k.txBps;
+                row.quiet = isLoopback(k.remote, k.v6 != 0);
+                built.rows[0].push_back(std::move(row));
+                continue;
+            }
+            const uint64_t key = (uint64_t(k.pid) << 17) | (uint64_t(k.udp) << 16) | k.localPort;
+            auto it = ports.find(key);
+            if (it == ports.end()) {
+                Row row;
+                row.pid = k.pid; row.proc = proc; row.what = c.service; row.port = k.localPort; row.udp = k.udp;
+                it = ports.emplace(key, built.rows[1].size()).first;
+                built.rows[1].push_back(std::move(row));
+            }
+            Row& row = built.rows[1][it->second];
+            row.addrs.push_back(c.local);
+            if (addrIsAny(k.local, k.v6 != 0)) row.any = true;
+            if (!isLoopback(k.local, k.v6 != 0)) row.onlyLocal = false;
+            row.rx = std::max(row.rx, k.rxBps);
+            row.tx = std::max(row.tx, k.txBps);
+        }
+        std::unordered_map<uint32_t, const std::wstring*> hosting;
+        for (auto& p : h.procs)
+            if (!p.hosts.empty()) hosting[p.pid] = &p.hosts;
+        for (auto& table : built.rows)
+            for (Row& row : table)
+                if (auto it = hosting.find(row.pid); it != hosting.end()) row.hosts = *it->second;
+        for (Row& row : built.rows[1]) {
+            // Who can reach it: the thing to know about a listening port.
+            row.quiet = !row.any && row.onlyLocal;
+            row.reach = row.any ? L"any address" : row.onlyLocal ? L"this machine only"
+                        : row.addrs.size() == 1 ? row.addrs[0].substr(0, row.addrs[0].rfind(L':'))
+                                                : fmt(L"%zu addresses", row.addrs.size());
+        }
+    }
+    std::vector<Row>& rows = built.rows[mode];
+    if (built.sort[mode] != g_connSort[mode] || built.desc[mode] != g_connDesc[mode]) {
+        built.sort[mode] = g_connSort[mode]; built.desc[mode] = g_connDesc[mode];
+        const int c = g_connSort[mode];
+        const bool d = g_connDesc[mode];
+        // The usual order first; a chosen column is then sorted on top of it.
+        std::sort(rows.begin(), rows.end(), [&](const Row& x, const Row& y) {
+            if (mode == 0) {
+                if (x.rx + x.tx != y.rx + y.tx) return x.rx + x.tx > y.rx + y.tx;
+                if (x.quiet != y.quiet) return y.quiet;
+                if (int k = words(x.proc, y.proc); k != CSTR_EQUAL) return k == CSTR_LESS_THAN;
+                return words(x.where, y.where) == CSTR_LESS_THAN;
+            }
+            if (x.port != y.port) return x.port < y.port;
+            if (x.udp != y.udp) return x.udp < y.udp;
+            return words(x.proc, y.proc) == CSTR_LESS_THAN;
+        });
+        if (c >= 0)
+            std::stable_sort(rows.begin(), rows.end(), [&](const Row& p, const Row& q) {
+                const Row &x = d ? q : p, &y = d ? p : q;
+                if (c == 0) return words(x.proc, y.proc) == CSTR_LESS_THAN;
+                if (mode == 0) {
+                    if (c == 1) return words(x.where, y.where) == CSTR_LESS_THAN;
+                    if (c == 2) return x.port < y.port;
+                } else {
+                    if (c == 1) return x.udp < y.udp;
+                    if (c == 2) return x.port < y.port;
+                    if (c == 3) return words(x.reach, y.reach) == CSTR_LESS_THAN;
+                }
+                return x.rx + x.tx < y.rx + y.tx;
+            });
+    }
+
+    // The switch between the two tables, each with its count.
+    {
+        float px = r.x + 14;
+        static const wchar_t* names[2] = {L"Connections", L"Listening"};
+        for (int i = 0; i < 2; i++) {
+            const std::wstring count = std::to_wstring(built.rows[i].size());
+            const float nw = textW(F_SMALL, names[i]), pw = nw + textW(F_SMALL, count) + 28;
+            R pill{px, hy + 1, pw, 22};
+            const bool on = mode == i, hov = hover(pill);
+            rfill(pill, 7, on ? acc(pal::cpu, 0.16f, 0.1f) : col(hov ? 0x1B2130 : 0x131722));
+            rstroke(pill, 7, on ? acc(pal::cpu, 0.6f, 0.2f) : col(pal::border));
+            text(pill.x + 10, pill.y + 3, F_SMALL, col(on || hov ? pal::text : pal::dim), names[i]);
+            text(pill.x + 10 + nw + 8, pill.y + 3, F_SMALL, col(pal::dim), count);
+            if (!on && clicked(pill)) {
+                g_connMode = i;
+                g_scroll[P_CONNS] = g_scrollTarget[P_CONNS] = 0;
+            }
+            px += pw + 6;
+        }
+        // How much each one is carrying comes from the same trace as the Files view.
+        std::wstring note;
+        if (h.connDropped) note = fmt(L"%u more not shown", h.connDropped);
+        else if (!h.connRates && h.ioTrace == 1) note = L"traffic figures need administrator rights";
+        if (!note.empty() && r.r() - 16 - px > 90) text(r.r() - 16, hy + 4, F_SMALL, col(pal::faint), fit(F_SMALL, note, r.r() - 16 - px - 8), 2);
+    }
+    hy += 28;
+
+    // Columns: [0] is the process and takes what is left.
+    struct Col { int id; const wchar_t* name; float w; bool right; };
+    const float rateW = h.connRates && r.w >= 300 ? 78.f : 0.f;
+    std::vector<Col> cols;
+    if (mode == 0) {
+        const float localW = r.w >= 430 ? 58.f : 0.f;
+        const float whereW = std::clamp(r.w - 24 - 8 - rateW - localW - 120, 110.f, 250.f);
+        cols = {{0, L"Process", 0, false}, {1, L"Remote", whereW, false}, {2, L"Local port", localW, true}, {3, L"Rate", rateW, true}};
+    } else {
+        const float reachW = r.w >= 400 ? 122.f : 0.f;
+        // No rate here: a listening port carries nothing itself (a UDP port's traffic is in its tooltip),
+        // and the room is better spent on which service a svchost.exe is.
+        cols = {{0, L"Process", 0, false}, {2, L"Port", r.w >= 360 ? 124.f : 62.f, false}, {1, L"Proto", r.w >= 330 ? 48.f : 0.f, false},
+                {3, L"Reach", reachW, false}};
+    }
+    float fixed = 0;
+    for (auto& c : cols) fixed += c.w;
+    cols[0].w = std::max(60.f, r.w - 24 - 8 - fixed);
+    std::vector<float> cx(cols.size() + 1);
+    cx[0] = r.x + 12;
+    for (size_t i = 0; i < cols.size(); i++) cx[i + 1] = cx[i] + cols[i].w;
+    for (size_t i = 0; i < cols.size(); i++) {
+        const Col& c = cols[i];
+        if (c.w <= 0) continue;
+        R hc{cx[i], hy, c.w, 22};
+        const bool act = g_connSort[mode] == c.id;
+        std::wstring label = c.name;
+        if (act) label += g_connDesc[mode] ? L" \x25BE" : L" \x25B4";
+        D2D1_COLOR_F color = act ? col(pal::text) : hover(hc) ? col(pal::text, 0.8f) : col(pal::faint);
+        if (c.right) text(hc.r() - 8, hy + 3, F_SMALL, color, label, 2);
+        else text(hc.x + 6, hy + 3, F_SMALL, color, label);
+        if (!clicked(hc)) continue;
+        // Once for the usual direction, again for the other, a third time for the usual order.
+        const bool usual = c.right && !(mode == 0 && c.id == 2);   // rates start with the largest; names and ports with the first
+        if (!act) { g_connSort[mode] = c.id; g_connDesc[mode] = usual; }
+        else if (g_connDesc[mode] == usual) g_connDesc[mode] = !usual;
+        else { g_connSort[mode] = -1; g_connDesc[mode] = mode == 0; }
+        g_scrollTarget[P_CONNS] = 0;
+    }
+    fill({r.x + 12, hy + 23, r.w - 24, 1}, col(pal::border));
+
+    const float rowH = 23;
+    R body{r.x + 6, hy + 26, r.w - 12, r.b() - (hy + 26) - 8};
+    size_t first = tableScroll(P_CONNS, body, rows.size(), rowH, dt);
+    if (rows.empty()) {
+        text(r.x + r.w * 0.5f, body.y + 40, F_SMALL, col(pal::faint), mode == 0 ? L"No connections open" : L"Nothing is listening", 1);
+        return;
+    }
+    if (g_pass == 1 && !hover(body)) return;
+
+    clipPush(body);
+    for (size_t k = first; k < rows.size(); k++) {
+        const float y = body.y + k * rowH - g_scroll[P_CONNS];
+        if (y > body.b()) break;
+        const Row& row = rows[k];
+        R line{body.x, y, body.w, rowH};
+        const bool hov = hover(line) && hover(body);
+        if (g_pass == 1 && !hov) continue;
+        if (hov) rfill({line.x, line.y + 1, line.w, line.h - 2}, 5, col(0x171C28));
+        const float dimmed = row.quiet ? 0.5f : 1.f;
+        for (size_t i = 0; i < cols.size(); i++) {
+            const Col& c = cols[i];
+            if (c.w <= 0) continue;
+            const float x = cx[i] + 6, avail = c.w - 12;
+            if (c.id == 0) {
+                const float used = text(x, y + 3, F_BODY, col(pal::text, (hov ? 1.f : 0.92f) * dimmed), fit(F_BODY, row.proc, avail));
+                if (!row.hosts.empty() && avail - used > 44)
+                    text(x + used + 9, y + 5, F_SMALL, col(pal::faint), fit(F_SMALL, row.hosts, avail - used - 9));
+            } else if (mode == 0 && c.id == 1) {
+                // Where it goes, then what that port usually is, or that the connection is half open.
+                const float used = text(x, y + 3, F_BODY, col(pal::text, 0.9f * dimmed), fit(F_BODY, row.where, avail));
+                const std::wstring& tag = row.state.empty() ? row.what : row.state;
+                if (!tag.empty() && avail - used > 34)
+                    text(x + used + 8, y + 5, F_SMALL, row.state.empty() ? col(pal::faint) : acc(pal::warn, 0.9f, 0.1f), fit(F_SMALL, tag, avail - used - 8));
+            } else if (mode == 0 && c.id == 2) {
+                text(cx[i + 1] - 8, y + 3, F_BODY, col(pal::faint), std::to_wstring(row.port), 2);
+            } else if (mode == 1 && c.id == 1) {
+                text(x, y + 3, F_BODY, col(pal::dim, dimmed), row.udp ? L"UDP" : L"TCP");
+            } else if (mode == 1 && c.id == 2) {
+                const float used = text(x, y + 3, F_BODY, col(pal::text, 0.9f * dimmed), std::to_wstring(row.port));
+                if (!row.what.empty() && avail - used > 34) text(x + used + 8, y + 5, F_SMALL, col(pal::faint), fit(F_SMALL, row.what, avail - used - 8));
+            } else if (mode == 1 && c.id == 3) {
+                text(x, y + 3, F_BODY, col(row.quiet ? pal::faint : pal::dim), fit(F_BODY, row.reach, avail));
+            } else {
+                const float rate = row.rx + row.tx, heat = rateHeat(rate);
+                if (heat > 0) rfill({cx[i] + 3, y + 3, c.w - 6, rowH - 6}, 4, acc(row.tx > row.rx ? pal::netTx : pal::netRx, 0.025f + 0.20f * heat, heat * 0.4f));
+                if (rate >= 1) text(cx[i + 1] - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(rate), 2);
+            }
+        }
+
+        if (hov && clicked(line, 1)) post(new UiReq{REQ_PROC_MENU, h.id, row.pid, row.proc, h.name, h.local});
+        if (hov && g_pass == 1) {
+            std::vector<TipLine> lines = {{pal::text, row.proc + fmt(L"   \x00B7   PID %u", row.pid)}};
+            if (mode == 0) {
+                // Windows lists the two ends, not which of them made the call.
+                lines.push_back({pal::netRx, L"remote " + row.where + (row.what.empty() ? L"" : L"   \x00B7   " + row.what) +
+                                                 (row.state.empty() ? L"" : L"   \x00B7   " + row.state)});
+                lines.push_back({pal::dim, L"local " + row.local + (row.quiet ? L"   \x00B7   stays on this machine" : L"")});
+            } else {
+                lines.push_back({pal::netRx, std::wstring(row.udp ? L"UDP" : L"TCP") + fmt(L" port %u", row.port) +
+                                                 (row.what.empty() ? L"" : L"   \x00B7   " + row.what) + L"   \x00B7   " + row.reach});
+                if (!row.any)
+                    for (size_t i = 0; i < row.addrs.size() && i < 6; i++) lines.push_back({pal::dim, row.addrs[i]});
+            }
+            if (h.connRates && row.rx + row.tx >= 1)
+                lines.push_back({pal::dim, L"receiving " + rateStr(row.rx) + L"   \x00B7   sending " + rateStr(row.tx)});
+            describeProc(h, row.pid, lines, false);
+            const bool below = y + rowH + 2 + 8 + 16.f * lines.size() < G.H - 8;
+            floatTip(in.mx, below ? y + rowH + 2 : y - 2, lines, !below);
+        }
+    }
+    clipPop();
+    tableScrollbar(P_CONNS, r, body, rows.size(), rowH);
 }
 
 // ---------------------------------------------------------------- panes ----
@@ -2913,7 +3343,7 @@ struct PaneCtx {
     const proto::Fast& f;   // the readout snapshot
     double now, window, tR, tL;
 };
-static const wchar_t* kPaneTitle[P_COUNT] = {L"", L"CPU", L"LOGICAL PROCESSORS", L"MEMORY", L"GPU", L"DISK", L"NETWORK", L"", L"", L""};
+static const wchar_t* kPaneTitle[P_COUNT] = {L"", L"CPU", L"LOGICAL PROCESSORS", L"MEMORY", L"GPU", L"DISK", L"NETWORK", L"", L"", L"", L""};
 
 // A graph pane is picked up by the strip its title sits in.
 static void paneGrip(int pane, const R& r) { grip(pane, {r.x, r.y, r.w, std::min(52.f, r.h)}); }
@@ -3084,7 +3514,9 @@ static void memoryPane(const PaneCtx& c, const R& r) {
         GraphStyle m;
         m.color = pal::mem;
         drawSeries(gkey(h, 3), h, h.mem, g, 100, window, tR, m);
-        healthChip(h, g, proto::HG_MEMORY);
+        const R chip = healthChip(h, g, proto::HG_MEMORY);
+        // Memory read back from disk because RAM ran short: the figure that tells "full" from "short".
+        if (h.procSeq) cornerNote(g, chip, fmt(L"%.0f hard faults/s", h.hardFaults), h.hardFaults >= 1000 ? pal::warn : pal::faint);
         uint64_t idx; float x;
         if (graphProbe(h, g, window, tR, idx, x)) {
             std::vector<TipLine> tip = {{pal::dim, fmt(L"%.1f s ago", tR - h.timeAt(idx))},
@@ -3214,7 +3646,15 @@ static void diskPane(const PaneCtx& c, const R& r) {
         drawSeries(gkey(h, 6), h, h.diskR, g, vmax, window, tR, a);
         drawSeries(gkey(h, 7), h, h.diskW, g, vmax, window, tR, b);
         { Dyn dyn; text(g.x + 4, g.y + 2, F_SMALL, col(pal::faint), rateStr(vmax)); }
-        healthChip(h, g, proto::HG_STORAGE, -1, 0.8f);
+        const R chip = healthChip(h, g, proto::HG_STORAGE, -1, 0.8f);
+        // How long a transfer takes on the disk that is working hardest: a busy disk that
+        // answers in a millisecond is fine, one that takes a hundred is what everything waits for.
+        if (busyIdx >= 0 && busiest >= 1.f && f.disks[busyIdx].responseMs >= 0) {
+            const float ms = f.disks[busyIdx].responseMs;
+            std::wstring note = fmt(ms < 10 ? L"%.1f ms response" : L"%.0f ms response", ms);
+            if (f.disks.size() > 1) note = fmt(L"Disk %d  \x00B7  ", busyIdx) + note;
+            cornerNote(g, chip, note, ms >= 100 ? pal::warn : pal::faint);
+        }
         uint64_t idx; float x;
         if (graphProbe(h, g, window, tR, idx, x))
             tooltip(g, x, {{pal::dim, fmt(L"%.1f s ago", tR - h.timeAt(idx))},
@@ -3375,7 +3815,8 @@ static void drawFrame(double now, float dt) {
     uint64_t sig = 1469598103934665603ull;
     auto mix = [&](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
     mix(g_hosts.size()); mix(g_sel); mix(G.theme); mix(G.pw); mix(G.ph); mix(g_windowIdx); mix(g_rateIdx);
-    mix(g_sortCol); mix(g_sortDesc); mix(g_showStats); mix(static_cast<uint64_t>(now * 4.0));
+    mix(g_sortCol); mix(g_sortDesc); mix(g_fileSort); mix(g_fileDesc); mix(g_showStats); mix(static_cast<uint64_t>(now * 4.0));
+    mix(g_connMode); mix(g_connSort[0]); mix(g_connSort[1]); mix(g_connDesc[0]); mix(g_connDesc[1]);
     mix(g_modal.kind); mix(g_layoutRev); mix(g_coresView); mix(g_chipLevel); mix(g_drag.kind); mix(askUsage);
     for (float v : g_scroll) {
         uint32_t scrollBits;
@@ -3384,6 +3825,7 @@ static void drawFrame(double now, float dt) {
     }
     for (auto& h : g_hosts) {
         mix(h->id); mix(static_cast<uint64_t>(h->state)); mix(h->procSeq); mix(h->healthSeq); mix(h->ioTrace); mix(h->epoch); mix(h->haveHello);
+        mix(h->connSeq);
         mix(h->n > 0); mix(now - h->lastArrival > 3.0);
         for (wchar_t ch : h->status) mix(ch);
     }
@@ -3735,8 +4177,15 @@ static void loadSettings(WINDOWPLACEMENT& wp, bool& havePlacement) {
     g_windowIdx = std::clamp(get(L"window", g_windowIdx), 0, 2);
     g_rateIdx = std::clamp(get(L"rate", g_rateIdx), 0, 3);
     g_hdrLevel = std::clamp(get(L"hdr", g_hdrLevel), 0, 3);
-    g_sortCol = std::clamp(get(L"sortColumn", g_sortCol), 0, 6);
+    g_sortCol = std::clamp(get(L"sortColumn", g_sortCol), 0, 7);
+    g_connMode = std::clamp(get(L"connectionsView", g_connMode), 0, 1);
+    g_connSort[0] = std::clamp(get(L"connectionsSortColumn", g_connSort[0]), -1, 3);
+    g_connDesc[0] = get(L"connectionsSortDescending", g_connDesc[0] ? 1 : 0) != 0;
+    g_connSort[1] = std::clamp(get(L"listeningSortColumn", g_connSort[1]), -1, 3);
+    g_connDesc[1] = get(L"listeningSortDescending", g_connDesc[1] ? 1 : 0) != 0;
     g_sortDesc = get(L"sortDescending", g_sortDesc ? 1 : 0) != 0;
+    g_fileSort = std::clamp(get(L"filesSortColumn", g_fileSort), -1, 4);
+    g_fileDesc = get(L"filesSortDescending", g_fileDesc ? 1 : 0) != 0;
     g_coresView = std::clamp(get(L"coresView", g_coresView), 0, 1);
     g_chipLevel = std::clamp(get(L"healthChips", g_chipLevel), 0, 2);
     g_showStats = get(L"frameTime", g_showStats ? 1 : 0) != 0;
@@ -3745,7 +4194,20 @@ static void loadSettings(WINDOWPLACEMENT& wp, bool& havePlacement) {
     wchar_t layout[2048] = L"";
     GetPrivateProfileStringW(L"view", L"layout", L"", layout, 2048, f.c_str());
     g_root = parseLayout(narrow(layout));
-    if (!g_root) g_root = defaultLayout();
+    if (!g_root) {
+        g_root = defaultLayout();
+    } else if (get(L"layoutVersion", 1) < kLayoutVersion && !leafOf(P_CONNS)) {
+        // An arrangement saved before there was a Connections view: it joins the other lists, behind the tab on show.
+        Node* lists = nullptr;
+        for (int p : {P_PROCS, P_FILES, P_HEALTH})
+            if (!lists) lists = leafOf(p);
+        if (lists) {
+            const int shown = lists->panes[lists->active];
+            lists->panes.push_back(P_CONNS);
+            std::sort(lists->panes.begin(), lists->panes.end());
+            lists->active = static_cast<int>(std::find(lists->panes.begin(), lists->panes.end(), shown) - lists->panes.begin());
+        }
+    }
     g_intervalMs = kRates[g_rateIdx];
     RECT r{get(L"left", 0), get(L"top", 0), get(L"right", 0), get(L"bottom", 0)};
     havePlacement = r.right - r.left >= 400 && r.bottom - r.top >= 300;
@@ -3764,10 +4226,18 @@ static void saveSettings(const WINDOWPLACEMENT& wp) {
     put(L"hdr", g_hdrLevel);
     put(L"sortColumn", g_sortCol);
     put(L"sortDescending", g_sortDesc ? 1 : 0);
+    put(L"filesSortColumn", g_fileSort);
+    put(L"filesSortDescending", g_fileDesc ? 1 : 0);
     put(L"coresView", g_coresView);
     put(L"healthChips", g_chipLevel);
     put(L"frameTime", g_showStats ? 1 : 0);
     put(L"machinesWidth", static_cast<int>(g_machinesW));
+    put(L"connectionsView", g_connMode);
+    put(L"connectionsSortColumn", g_connSort[0]);
+    put(L"connectionsSortDescending", g_connDesc[0] ? 1 : 0);
+    put(L"listeningSortColumn", g_connSort[1]);
+    put(L"listeningSortDescending", g_connDesc[1] ? 1 : 0);
+    put(L"layoutVersion", kLayoutVersion);
     if (g_root) WritePrivateProfileStringW(L"view", L"layout", widen(layoutText(*g_root)).c_str(), f.c_str());
     if (wp.length) {
         put(L"left", wp.rcNormalPosition.left);

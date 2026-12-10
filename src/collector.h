@@ -17,6 +17,7 @@ public:
     void sampleFast(proto::Fast& out);   // cheap: safe at 20+ Hz
     void sampleSlow(proto::Slow& out);   // process list etc: ~1 Hz
     void sampleHealth(proto::Health& out);   // link speeds, error counters, drive health: every few seconds, own thread
+    void sampleNet(proto::Net& out);     // connections and listening ports: every couple of seconds, on the slow thread
 
     static bool killProcess(uint32_t pid);
 

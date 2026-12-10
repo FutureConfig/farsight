@@ -30,7 +30,7 @@ constexpr size_t kMaxBatch = 25;     // Aptabase accepts at most 25 events a req
 constexpr size_t kMaxLogLines = 400;
 constexpr uint64_t kMinute = 60'000, kHour = 60 * kMinute, kDay = 24 * kHour;
 
-const char* const kUseName[] = {"files_view", "health_view", "heat_map", "pane_moved", "pane_resized", "pane_hidden",
+const char* const kUseName[] = {"files_view", "health_view", "connections_view", "heat_map", "pane_moved", "pane_resized", "pane_hidden",
                                 "layout_reset", "settings", "end_process", "clear_standby", "machine_added",
                                 "machine_removed", "setup_ssh", "setup_winrm", "elevate", "ssh_session", "winrm_session"};
 static_assert(sizeof(kUseName) / sizeof(kUseName[0]) == static_cast<size_t>(Use::Count));

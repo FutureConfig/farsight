@@ -12,10 +12,10 @@
 namespace proto {
 
 constexpr uint32_t MAGIC = 0x54485346;   // "FSHT"
-constexpr uint16_t VERSION = 6;
+constexpr uint16_t VERSION = 7;
 constexpr uint32_t MAX_PAYLOAD = 8u << 20;
 
-enum FrameType : uint16_t { F_HELLO = 1, F_FAST = 2, F_SLOW = 3, F_HEALTH = 4 };
+enum FrameType : uint16_t { F_HELLO = 1, F_FAST = 2, F_SLOW = 3, F_HEALTH = 4, F_NET = 5 };
 
 #pragma pack(push, 1)
 struct FrameHdr {
@@ -134,6 +134,7 @@ struct GpuSample {
 
 struct DiskSample {
     float readBps = 0, writeBps = 0, active = 0;
+    float responseMs = -1;   // how long a transfer took on average over the last second or so; <0 = none to measure
 };
 
 struct Fast {
@@ -188,7 +189,18 @@ struct Proc {
     float ioBps = 0;      // read + write bytes/sec the process asked for (files, pipes)
     float netBps = 0;     // sent + received bytes/sec; only with Slow::ioTrace == 0
     uint64_t mem = 0;     // private working set
+    uint64_t gpuMem = 0;  // dedicated video memory it has committed, over every adapter
+    float faults = 0;     // hard page faults per second: memory it had to read back from disk
+    uint32_t handles = 0;
     std::string name;
+    // Who it is. Sent once, when the process is first seen, and again if the
+    // services it hosts change: these do not change and a command line is long.
+    uint8_t described = 0;
+    uint32_t parent = 0;      // process id it was started by (which may be gone, or reused)
+    uint64_t started = 0;     // Unix seconds, by this machine's clock (see Slow::clock)
+    std::string user;         // "name" or "DOMAIN\name"; empty when Windows would not say
+    std::string command;      // the command line, or failing that the path of the program
+    std::string services;     // one per line, "name<TAB>display name", for a process that hosts services
 };
 
 struct Volume {
@@ -216,6 +228,8 @@ struct Slow {
     uint64_t memStandby = 0;             // cached file data and trimmed pages: handed out the moment anything asks
     uint64_t memModified = 0;            // waiting to be written to disk before it can be reused
     uint64_t memFree = 0;                // holds nothing (free and zeroed pages)
+    float hardFaults = 0;                // hard page faults per second, all processes together
+    uint64_t clock = 0;                  // Unix seconds on this machine, to age Proc::started against
 };
 
 inline void encode(Writer& w, const Slow& s) {
@@ -223,7 +237,13 @@ inline void encode(Writer& w, const Slow& s) {
     w.put<uint32_t>(static_cast<uint32_t>(s.procs.size()));
     for (auto& p : s.procs) {
         w.put(p.pid); w.put(p.threads); w.put(p.cpu); w.put(p.gpu); w.put(p.ioBps); w.put(p.netBps); w.put(p.mem);
+        w.put(p.gpuMem); w.put(p.faults); w.put(p.handles);
         w.str(p.name);
+        w.put(p.described);
+        if (p.described) {
+            w.put(p.parent); w.put(p.started);
+            w.str(p.user); w.str(p.command); w.str(p.services);
+        }
     }
     w.put<uint16_t>(static_cast<uint16_t>(s.vols.size()));
     for (auto& v : s.vols) { w.str(v.name); w.put(v.total); w.put(v.free); }
@@ -231,6 +251,7 @@ inline void encode(Writer& w, const Slow& s) {
     w.put<uint16_t>(static_cast<uint16_t>(s.files.size()));
     for (auto& f : s.files) { w.put(f.pid); w.put(f.readBps); w.put(f.writeBps); w.str(f.path); }
     w.put(s.memLists); w.put(s.canPurge); w.put(s.memStandby); w.put(s.memModified); w.put(s.memFree);
+    w.put(s.hardFaults); w.put(s.clock);
 }
 
 inline bool decode(Reader& r, Slow& s) {
@@ -242,7 +263,14 @@ inline bool decode(Reader& r, Slow& s) {
         Proc p;
         p.pid = r.get<uint32_t>(); p.threads = r.get<uint32_t>();
         p.cpu = r.get<float>(); p.gpu = r.get<float>(); p.ioBps = r.get<float>(); p.netBps = r.get<float>();
-        p.mem = r.get<uint64_t>(); p.name = r.str();
+        p.mem = r.get<uint64_t>();
+        p.gpuMem = r.get<uint64_t>(); p.faults = r.get<float>(); p.handles = r.get<uint32_t>();
+        p.name = r.str();
+        p.described = r.get<uint8_t>();
+        if (p.described) {
+            p.parent = r.get<uint32_t>(); p.started = r.get<uint64_t>();
+            p.user = r.str(); p.command = r.str(); p.services = r.str();
+        }
         s.procs.push_back(std::move(p));
     }
     uint16_t nv = r.get<uint16_t>();
@@ -262,6 +290,42 @@ inline bool decode(Reader& r, Slow& s) {
     }
     s.memLists = r.get<uint8_t>(); s.canPurge = r.get<uint8_t>();
     s.memStandby = r.get<uint64_t>(); s.memModified = r.get<uint64_t>(); s.memFree = r.get<uint64_t>();
+    s.hardFaults = r.get<float>(); s.clock = r.get<uint64_t>();
+    return r.ok;
+}
+
+// ------------------------------------------------------------------ net ----
+// Every TCP connection, and every port something is listening on, with the
+// process that owns it. Windows hands this list to anyone; how much each one
+// is carrying comes from the same trace as the files view (Slow::ioTrace).
+enum ConnState : uint8_t { CS_LISTEN, CS_OPEN, CS_OPENING, CS_CLOSING };
+
+#pragma pack(push, 1)
+struct Conn {
+    uint8_t udp = 0;          // 0 TCP, 1 UDP (a UDP row is a port a program has bound: state is CS_LISTEN)
+    uint8_t v6 = 0;
+    uint8_t state = CS_LISTEN;
+    uint32_t pid = 0;
+    uint16_t localPort = 0, remotePort = 0;
+    uint8_t local[16] = {}, remote[16] = {};   // an IPv4 address is the first four bytes
+    float rxBps = 0, txBps = 0;                // only with Net::rates
+};
+#pragma pack(pop)
+
+struct Net {
+    uint8_t rates = 0;        // 1 = Conn::rxBps and txBps are measured
+    uint32_t dropped = 0;     // rows left out because there were too many to send
+    std::vector<Conn> conns;
+};
+
+inline void encode(Writer& w, const Net& n) {
+    w.put(n.rates); w.put(n.dropped);
+    w.vec(n.conns);
+}
+
+inline bool decode(Reader& r, Net& n) {
+    n.rates = r.get<uint8_t>(); n.dropped = r.get<uint32_t>();
+    n.conns = r.vec<Conn>();
     return r.ok;
 }
 

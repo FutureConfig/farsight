@@ -21,12 +21,24 @@ struct IoFile {
     std::string path;
 };
 
+// One conversation: a TCP connection, or the datagrams between a local UDP
+// port and one remote address. Addresses are as Windows logs them, in network
+// order (an IPv4 address in the first four bytes); ports are in host order.
+struct IoConn {
+    uint8_t udp = 0, v6 = 0;
+    uint16_t localPort = 0, remotePort = 0;
+    uint8_t local[16] = {}, remote[16] = {};
+    uint32_t pid = 0;
+    uint64_t sent = 0, received = 0;   // bytes
+};
+
 // Totals over one stretch of time (about a second).
 struct IoWindow {
     uint64_t seq = 0;       // 0 = nothing measured yet
     double seconds = 1;
     std::unordered_map<uint32_t, IoProc> procs;
     std::vector<IoFile> files;   // busiest first, capped
+    std::vector<IoConn> conns;   // every conversation that carried anything, capped
 };
 
 class IoTrace {

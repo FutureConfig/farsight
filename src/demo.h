@@ -263,14 +263,117 @@ inline void fast(int pi, double t, proto::Fast& f) {
     }
     for (size_t d = 0; d < p.disks.size(); d++) {
         proto::DiskSample ds;
-        double share = p.disks.size() == 1 ? 1.0 : (d == 0 ? 0.25 : 0.75 / (p.disks.size() - 1));
+        // The first disk holds Windows; on the file server nearly all the work is on the array behind it.
+        const double first = pi == 3 ? 0.06 : 0.25;
+        double share = p.disks.size() == 1 ? 1.0 : (d == 0 ? first : (1.0 - first) / (p.disks.size() - 1));
         ds.readBps = static_cast<float>(rd * share);
         ds.writeBps = static_cast<float>(wr * share);
         ds.active = static_cast<float>(std::clamp((rd + wr) * share / 4e6, 0.0, 99.0));
+        // Flash answers in a fraction of a millisecond; the file server's spinning disks take several, more when busy.
+        const bool spinning = pi == 3 && d > 0;
+        if (ds.active >= 0.5f)
+            ds.responseMs = static_cast<float>(spinning ? 5.5 + 0.16 * ds.active + 3 * N(0.9, 60 + static_cast<uint32_t>(d))
+                                                        : 0.07 + 0.004 * ds.active + 0.1 * N(0.9, 60 + static_cast<uint32_t>(d)));
         f.disks.push_back(ds);
     }
     f.netRx = static_cast<float>(rx);
     f.netTx = static_cast<float>(tx);
+}
+
+// Who the invented processes are: the account, and a command line of the kind the real program has.
+inline const char* userOf(int pi) {
+    static const char* users[4] = {"dev", "FORGE-LAB\\mira", "studio", "VAULT\\backup"};
+    return users[pi];
+}
+inline bool systemOwned(const std::string& name) {
+    static const char* names[] = {"System", "dwm.exe", "sshd.exe", "vssvc.exe", "MsMpEng.exe", "sqlservr.exe", "w3wp.exe", "dfsrs.exe",
+                                  "audiodg.exe", "nvcontainer.exe", "vmmemWSL", "csrss.exe", "services.exe", "lsass.exe", "winlogon.exe",
+                                  "fontdrvhost.exe", "SearchIndexer.exe", "spoolsv.exe", "smss.exe", "wininit.exe", "Registry",
+                                  "Secure System", "Memory Compression", "SecurityHealthService.exe", "WmiPrvSE.exe", "svchost.exe"};
+    for (auto n : names)
+        if (name == n) return true;
+    return false;
+}
+inline std::string commandOf(int pi, size_t index, const std::string& name) {
+    static const std::pair<const char*, const char*> known[] = {
+        {"cl.exe", "cl.exe /nologo /std:c++20 /O2 /MP /Yuengine.h /Fpbuild\\pch\\engine.pch /Fobuild\\obj\\ /c engine\\render\\renderer.cpp "
+                   "engine\\scene\\scene_graph.cpp engine\\physics\\physics_world.cpp"},
+        {"link.exe", "link.exe /NOLOGO /OUT:build\\bin\\atlas.exe /PDB:build\\bin\\atlas.pdb /DEBUG /LTCG @build\\atlas.rsp"},
+        {"msbuild.exe", "\"C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\MSBuild\\Current\\Bin\\MSBuild.exe\" atlas.sln /m "
+                        "/p:Configuration=Release /p:Platform=x64"},
+        {"devenv.exe", "\"C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\Common7\\IDE\\devenv.exe\" D:\\src\\atlas\\atlas.sln"},
+        {"chrome.exe", "\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\""},
+        {"Code.exe", "\"C:\\Users\\dev\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe\" D:\\src\\atlas"},
+        {"dwm.exe", "\"dwm.exe\""},
+        {"Spotify.exe", "\"C:\\Program Files\\WindowsApps\\SpotifyAB.SpotifyMusic_1.275.412.0_x64__zpdnekdrzrea0\\Spotify.exe\""},
+        {"Docker Desktop.exe", "\"C:\\Program Files\\Docker\\Docker\\frontend\\Docker Desktop.exe\" --name=dashboard"},
+        {"WindowsTerminal.exe", "\"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1.23.12811.0_x64__8wekyb3d8bbwe\\WindowsTerminal.exe\""},
+        {"explorer.exe", "C:\\Windows\\Explorer.EXE"},
+        {"blender.exe", "\"C:\\Program Files\\Blender Foundation\\Blender 4.5\\blender.exe\" -b E:\\scenes\\hangar_v12.blend -o "
+                        "E:\\renders\\hangar_v12\\frame_#### -a"},
+        {"tensorboard.exe", "\"C:\\Python312\\Scripts\\tensorboard.exe\" --logdir E:\\runs --port 6006"},
+        {"nvcontainer.exe", "\"C:\\Program Files\\NVIDIA Corporation\\NvContainer\\nvcontainer.exe\" -s NvContainerLocalSystem"},
+        {"sshd.exe", "\"C:\\Windows\\System32\\OpenSSH\\sshd.exe\" -R"},
+        {"conhost.exe", "\\??\\C:\\Windows\\system32\\conhost.exe 0x4"},
+        {"obs64.exe", "\"C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe\" --startrecording --profile \"Friday show\""},
+        {"NDI Screen Capture.exe", "\"C:\\Program Files\\NDI\\NDI 6 Tools\\Screen Capture\\NDI Screen Capture.exe\""},
+        {"vMix64.exe", "\"C:\\Program Files (x86)\\vMix\\vMix64.exe\" \"R:\\Shows\\friday.vmix\""},
+        {"Discord.exe", "\"C:\\Users\\studio\\AppData\\Local\\Discord\\app-1.0.9218\\Discord.exe\""},
+        {"StreamDeck.exe", "\"C:\\Program Files\\Elgato\\StreamDeck\\StreamDeck.exe\" --runinbk"},
+        {"voicemeeter8x64.exe", "\"C:\\Program Files (x86)\\VB\\Voicemeeter\\voicemeeter8x64.exe\""},
+        {"audiodg.exe", "C:\\Windows\\system32\\AUDIODG.EXE 0x4f8"},
+        {"vssvc.exe", "C:\\Windows\\system32\\vssvc.exe"},
+        {"robocopy.exe", "robocopy \\\\FORGE\\e$\\datasets T:\\Backups\\FORGE\\2026-12-07 /MIR /MT:16 /R:2 /W:5 /NP "
+                         "/LOG:T:\\Backups\\logs\\forge-2026-12-07.log"},
+        {"MsMpEng.exe", "\"C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26110.5-0\\MsMpEng.exe\""},
+        {"sqlservr.exe", "\"C:\\Program Files\\Microsoft SQL Server\\MSSQL16.MSSQLSERVER\\MSSQL\\Binn\\sqlservr.exe\" -sMSSQLSERVER"},
+        {"w3wp.exe", "c:\\windows\\system32\\inetsrv\\w3wp.exe -ap \"inventory\" -v \"v4.0\" -l \"webengine4.dll\" -a \\\\.\\pipe\\iisipm3c1d "
+                     "-h \"C:\\inetpub\\temp\\apppools\\inventory\\inventory.config\" -w \"\" -m 0"},
+        {"dfsrs.exe", "C:\\Windows\\system32\\DFSRs.exe"},
+    };
+    if (name == "python.exe")
+        return pi == 1 && index == 1 ? "python.exe -m clip_finetune --shards E:\\datasets\\laion-aesthetic --device cuda:1 --batch-size 384"
+                                     : "python.exe train.py --config configs\\vit-l16.yaml --device cuda:0 --resume E:\\runs\\vit-l16 "
+                                       "--workers 24";
+    for (auto& k : known)
+        if (name == k.first) return k.second;
+    if (name == "System" || name == "Registry" || name == "Secure System" || name == "Memory Compression" || name == "vmmemWSL") return {};
+    return "C:\\Windows\\System32\\" + name;
+}
+// The services behind the svchost.exe rows, in the order the rows are made.
+inline const std::vector<std::string>& serviceHosts() {
+    static const std::vector<std::string> v = {
+        "BrokerInfrastructure\tBackground Tasks Infrastructure Service\nDcomLaunch\tDCOM Server Process Launcher\nPlugPlay\tPlug and Play\n"
+        "Power\tPower\nSystemEventsBroker\tSystem Events Broker",
+        "RpcEptMapper\tRPC Endpoint Mapper\nRpcSs\tRemote Procedure Call (RPC)",
+        "LSM\tLocal Session Manager", "Dnscache\tDNS Client", "TermService\tRemote Desktop Services", "EventLog\tWindows Event Log",
+        "Schedule\tTask Scheduler", "IKEEXT\tIKE and AuthIP IPsec Keying Modules", "SSDPSRV\tSSDP Discovery", "W32Time\tWindows Time",
+        "BFE\tBase Filtering Engine\nmpssvc\tWindows Defender Firewall", "Dhcp\tDHCP Client", "nsi\tNetwork Store Interface Service",
+        "NlaSvc\tNetwork Location Awareness", "netprofm\tNetwork List Service", "LanmanServer\tServer", "LanmanWorkstation\tWorkstation",
+        "Winmgmt\tWindows Management Instrumentation", "CryptSvc\tCryptographic Services",
+        "BITS\tBackground Intelligent Transfer Service", "wuauserv\tWindows Update", "UsoSvc\tUpdate Orchestrator Service",
+        "WinRM\tWindows Remote Management (WS-Management)", "ProfSvc\tUser Profile Service", "Themes\tThemes",
+        "AudioEndpointBuilder\tWindows Audio Endpoint Builder", "Audiosrv\tWindows Audio", "FontCache\tWindows Font Cache Service",
+        "gpsvc\tGroup Policy Client", "SENS\tSystem Event Notification Service", "ShellHWDetection\tShell Hardware Detection",
+        "iphlpsvc\tIP Helper", "SysMain\tSysMain", "TimeBrokerSvc\tTime Broker", "TokenBroker\tWeb Account Manager",
+        "StateRepository\tState Repository Service", "WpnService\tWindows Push Notifications System Service",
+        "DiagTrack\tConnected User Experiences and Telemetry", "Appinfo\tApplication Information",
+        "camsvc\tCapability Access Manager Service", "CDPSvc\tConnected Devices Platform Service", "DPS\tDiagnostic Policy Service",
+        "DusmSvc\tData Usage", "InstallService\tMicrosoft Store Install Service", "LicenseManager\tWindows License Manager Service",
+        "NcbService\tNetwork Connection Broker", "PcaSvc\tProgram Compatibility Assistant Service", "StorSvc\tStorage Service",
+        "UserManager\tUser Manager", "WdiServiceHost\tDiagnostic Service Host", "Wcmsvc\tWindows Connection Manager",
+        "DispBrokerDesktopSvc\tDisplay Policy Service", "lfsvc\tGeolocation Service", "TrkWks\tDistributed Link Tracking Client",
+        "WSearch\tWindows Search", "Spooler\tPrint Spooler", "SecurityHealthService\tWindows Security Service",
+        "sppsvc\tSoftware Protection", "DoSvc\tDelivery Optimization", "wscsvc\tSecurity Center", "KeyIso\tCNG Key Isolation",
+        "SamSs\tSecurity Accounts Manager", "VaultSvc\tCredential Manager", "WbioSrvc\tWindows Biometric Service",
+        "TabletInputService\tTouch Keyboard and Handwriting Panel Service", "hidserv\tHuman Interface Device Service",
+        "DeviceAssociationService\tDevice Association Service", "NgcSvc\tMicrosoft Passport", "wlidsvc\tMicrosoft Account Sign-in Assistant",
+        "OneSyncSvc\tSync Host", "cbdhsvc\tClipboard User Service", "WebClient\tWebClient", "fdPHost\tFunction Discovery Provider Host",
+        "FDResPub\tFunction Discovery Resource Publication", "QWAVE\tQuality Windows Audio Video Experience",
+        "RasMan\tRemote Access Connection Manager", "SstpSvc\tSecure Socket Tunneling Protocol Service", "PolicyAgent\tIPsec Policy Agent",
+        "lmhosts\tTCP/IP NetBIOS Helper", "WinHttpAutoProxySvc\tWinHTTP Web Proxy Auto-Discovery Service",
+    };
+    return v;
 }
 
 inline void slow(int pi, double t, const proto::Fast& f, proto::Slow& out, double purgedAt) {
@@ -278,6 +381,25 @@ inline void slow(int pi, double t, const proto::Fast& f, proto::Slow& out, doubl
     const uint32_t s = 5000u * (pi + 1);
     out = proto::Slow{};
     out.uptimeMs = static_cast<uint64_t>((3.0 + pi * 5.4) * 86400e3 + t * 1e3);
+    {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        out.clock = ((uint64_t(ft.dwHighDateTime) << 32 | ft.dwLowDateTime) - 116444736000000000ull) / 10000000ull;
+    }
+    // The file server leans on its page file while a backup runs; the others hardly at all.
+    out.hardFaults = static_cast<float>(pi == 3 ? 14 + 420 * burst(t * 0.045, 1000u * (pi + 1) + 1, 0.42) * noise(t * 0.8, s + 72)
+                                                : 1 + 9 * noise(t * 0.6, s + 72));
+    double gpuWeights = 0, vramUsed = 0;
+    for (auto& d : p.procs) gpuWeights += d.gpu;
+    for (auto& g : f.gpus) vramUsed += static_cast<double>(g.dedicatedUsed);
+    const uint64_t booted = out.clock - out.uptimeMs / 1000;
+    // Every process is described on every pass: there is no connection here to save anything on.
+    auto describe = [&](proto::Proc& pr, size_t index, double age) {
+        pr.described = 1;
+        pr.started = booted + static_cast<uint64_t>((out.clock - booted) * (1.0 - age));
+        pr.user = systemOwned(pr.name) ? (pr.name == "dwm.exe" ? "Window Manager\\DWM-1" : "SYSTEM") : userOf(pi);
+        pr.command = commandOf(pi, index, pr.name);
+    };
     // Most of what is "available" is standby cache. Emptied, it fills up again
     // over the next minute or so as files are read.
     {
@@ -314,6 +436,12 @@ inline void slow(int pi, double t, const proto::Fast& f, proto::Slow& out, doubl
         pr.netBps = static_cast<float>(d.netMb * 1048576.0 * (0.55 + 0.9 * noise(t * 0.7, s + 300 + static_cast<uint32_t>(i))) *
                                        (d.netMb > 20 ? std::min(1.0, f.cpu / 40.0) : 1.0));
         pr.threads = 4 + static_cast<uint32_t>(hash01(i, s + 3) * 90);
+        pr.handles = 180 + static_cast<uint32_t>(hash01(i, s + 4) * 2400);
+        // Whoever works the card holds its memory, in the same proportions.
+        if (d.gpu > 0 && gpuWeights > 0)
+            pr.gpuMem = static_cast<uint64_t>(vramUsed * 0.93 * d.gpu / gpuWeights * (0.98 + 0.04 * noise(t * 0.05, s + 60 + static_cast<uint32_t>(i))));
+        pr.faults = static_cast<float>(out.hardFaults * d.cpuShare * wob);
+        describe(pr, i, d.cpuShare > 0.09 ? 0.0004 + 0.002 * hash01(i, s + 8) : 0.05 + 0.9 * hash01(i, s + 8));
         // The process's I/O, shared out between its files in shifting proportions.
         double wsum = 0;
         std::vector<double> wts;
@@ -355,6 +483,7 @@ inline void slow(int pi, double t, const proto::Fast& f, proto::Slow& out, doubl
                                        "sihost.exe", "taskhostw.exe", "spoolsv.exe", "conhost.exe", "smss.exe",
                                        "wininit.exe", "Registry", "Secure System", "Memory Compression",
                                        "SecurityHealthService.exe", "WmiPrvSE.exe"};
+    size_t nextService = 0;
     for (int i = 0; i < p.background; i++) {
         proto::Proc pr;
         const char* name = i < 60 ? "svchost.exe" : background[static_cast<size_t>(hash01(i, s + 5) * 19.99)];
@@ -366,11 +495,145 @@ inline void slow(int pi, double t, const proto::Fast& f, proto::Slow& out, doubl
         pr.cpu = static_cast<float>(a > 0.9 ? 0.3 * noise(t * 0.6, s + 200 + i) : 0.0);
         pr.mem = static_cast<uint64_t>((2 + 60 * a * a) * 1048576.0);
         pr.threads = 2 + static_cast<uint32_t>(a * 30);
+        pr.handles = 90 + static_cast<uint32_t>(a * 900);
+        describe(pr, 100 + i, 0.97 + 0.03 * a);
+        const bool userSide = pr.name == "RuntimeBroker.exe" || pr.name == "ctfmon.exe" || pr.name == "sihost.exe" ||
+                              pr.name == "taskhostw.exe" || pr.name == "conhost.exe";
+        if (userSide) pr.user = userOf(pi);
+        if (pr.name == "svchost.exe" && nextService < serviceHosts().size()) {
+            pr.services = serviceHosts()[nextService++];
+            const std::string first = pr.services.substr(0, pr.services.find('\t'));
+            static const char* groups[3] = {"netsvcs", "LocalServiceNetworkRestricted", "NetworkService"};
+            pr.command = std::string("C:\\Windows\\System32\\svchost.exe -k ") + groups[static_cast<size_t>(a * 2.99)] + " -p -s " + first;
+            pr.user = a < 0.5 ? "SYSTEM" : a < 0.8 ? "LOCAL SERVICE" : "NETWORK SERVICE";
+        }
         out.procs.push_back(std::move(pr));
     }
     out.nproc = static_cast<uint32_t>(out.procs.size());
     out.nthreads = out.nproc * 17 + 300;
     out.nhandles = out.nproc * 410;
+}
+
+// Connections and listening ports for the invented machines. The machines sit
+// on one invented network (10.20.0.x); everything further away uses addresses
+// set aside for examples, which belong to nobody.
+struct Talk {
+    const char* proc;      // "System" is the kernel; "svc:<name>" the svchost.exe hosting that service
+    const char* remote;
+    uint16_t port;         // the remote port; for incoming, the local one
+    double share;          // of the process's traffic
+    bool incoming = false;
+    double sent = 0.15;    // how much of it is outgoing
+};
+struct Listen {
+    const char* proc;
+    uint16_t port;
+    bool udp = false;
+    int where = 0;         // 0 any address, 1 this machine only, 2 the network address only
+};
+
+inline void net(int pi, double t, const proto::Slow& sl, proto::Net& out) {
+    static const std::vector<Listen> everywhere = {
+        {"svc:RpcSs", 135}, {"System", 445}, {"System", 139, false, 2}, {"System", 5985}, {"lsass.exe", 49664}, {"wininit.exe", 49665},
+        {"svc:EventLog", 49666}, {"svc:Schedule", 49667}, {"services.exe", 49668}, {"svc:TermService", 3389},
+        {"svc:TermService", 3389, true}, {"System", 137, true, 2}, {"System", 138, true, 2}, {"svc:Dnscache", 5353, true},
+        {"svc:Dnscache", 5355, true}, {"svc:IKEEXT", 500, true}, {"svc:IKEEXT", 4500, true}, {"svc:SSDPSRV", 1900, true},
+        {"svc:W32Time", 123, true, 1},
+    };
+    static const std::vector<Listen> own[4] = {
+        {{"Code.exe", 51290, false, 1}, {"Docker Desktop.exe", 2375, false, 1}, {"vmmemWSL", 5432, false, 1}, {"vmmemWSL", 8080},
+         {"chrome.exe", 5353, true}, {"Spotify.exe", 57621}, {"Spotify.exe", 57621, true}, {"devenv.exe", 49790, false, 1}},
+        {{"sshd.exe", 22}, {"tensorboard.exe", 6006, false, 1}, {"python.exe", 29500, false, 1}, {"nvcontainer.exe", 49710, false, 1}},
+        {{"obs64.exe", 4455}, {"NDI Screen Capture.exe", 5960}, {"NDI Screen Capture.exe", 5961}, {"vMix64.exe", 8088},
+         {"vMix64.exe", 8099, false, 1}, {"chrome.exe", 5353, true}, {"Discord.exe", 6463, false, 1}, {"Spotify.exe", 57621},
+         {"StreamDeck.exe", 28196, false, 1}},
+        {{"sshd.exe", 22}, {"System", 80}, {"System", 443}, {"sqlservr.exe", 1433}, {"sqlservr.exe", 1434, false, 1},
+         {"dfsrs.exe", 5722}, {"svc:Dnscache", 53, true, 1}},
+    };
+    static const std::vector<Talk> talks[4] = {
+        {{"chrome.exe", "203.0.113.41", 443, 0.55}, {"chrome.exe", "203.0.113.87", 443, 0.3}, {"chrome.exe", "198.51.100.12", 443, 0.15},
+         {"devenv.exe", "198.51.100.77", 443, 1}, {"msbuild.exe", "10.20.0.14", 445, 1, false, 0.7}, {"Code.exe", "198.51.100.140", 443, 1},
+         {"Spotify.exe", "192.0.2.61", 4070, 1}, {"Docker Desktop.exe", "192.0.2.118", 443, 1}, {"vmmemWSL", "203.0.113.9", 443, 0.8},
+         {"vmmemWSL", "10.20.0.14", 5432, 0.2, false, 0.5}, {"System", "10.20.0.14", 445, 1, false, 0.9}},
+        {{"python.exe", "10.20.0.14", 445, 0.9}, {"python.exe", "198.51.100.33", 443, 0.1, false, 0.6},
+         {"tensorboard.exe", "10.20.0.11", 6006, 1, true, 0.9}, {"sshd.exe", "10.20.0.11", 22, 1, true, 0.6},
+         {"System", "10.20.0.14", 445, 1, false, 0.1}},
+        {{"obs64.exe", "203.0.113.200", 1935, 1, false, 0.98}, {"NDI Screen Capture.exe", "10.20.0.31", 5961, 1, true, 0.97},
+         {"vMix64.exe", "10.20.0.31", 5960, 0.9}, {"vMix64.exe", "198.51.100.90", 443, 0.1}, {"Discord.exe", "192.0.2.201", 443, 0.6},
+         {"Discord.exe", "192.0.2.144", 443, 0.4, false, 0.5}, {"chrome.exe", "203.0.113.41", 443, 0.7},
+         {"chrome.exe", "198.51.100.12", 443, 0.3}, {"Spotify.exe", "192.0.2.61", 4070, 1}},
+        {{"System", "10.20.0.11", 445, 0.46, true, 0.02}, {"System", "10.20.0.12", 445, 0.5, true, 0.02},
+         {"System", "10.20.0.13", 445, 0.04, true, 0.6}, {"sqlservr.exe", "10.20.0.21", 1433, 0.7, true, 0.7},
+         {"sqlservr.exe", "10.20.0.22", 1433, 0.3, true, 0.7}, {"w3wp.exe", "10.20.0.21", 443, 0.6, true, 0.85},
+         {"w3wp.exe", "10.20.0.37", 443, 0.4, true, 0.85}, {"sshd.exe", "10.20.0.11", 22, 1, true, 0.6},
+         {"dfsrs.exe", "10.20.0.15", 5722, 1, false, 0.9}, {"robocopy.exe", "10.20.0.12", 445, 1, false, 0.03}},
+    };
+    out = proto::Net{};
+    out.rates = 1;
+    // Which process a name means, and how much it is sending and receiving in all.
+    auto find = [&](const char* who) -> const proto::Proc* {
+        const bool service = strncmp(who, "svc:", 4) == 0;
+        const std::string want = service ? std::string(who + 4) + "\t" : std::string(who);
+        for (auto& p : sl.procs) {
+            if (!service ? p.name == want : p.services.rfind(want, 0) == 0 || p.services.find("\n" + want) != std::string::npos) return &p;
+        }
+        return nullptr;
+    };
+    auto address = [](const char* text, uint8_t* to) {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        sscanf_s(text, "%u.%u.%u.%u", &a, &b, &c, &d);
+        to[0] = static_cast<uint8_t>(a); to[1] = static_cast<uint8_t>(b); to[2] = static_cast<uint8_t>(c); to[3] = static_cast<uint8_t>(d);
+    };
+    const std::string self = "10.20.0." + std::to_string(11 + pi);
+    const uint32_t s = 7000u * (pi + 1);
+    size_t n = 0;
+    for (const Talk& k : talks[pi]) {
+        n++;
+        const proto::Proc* p = find(k.proc);
+        if (!p && strcmp(k.proc, "System") != 0) continue;
+        proto::Conn c;
+        c.state = proto::CS_OPEN;
+        c.pid = p ? p->pid : 4;
+        address(self.c_str(), c.local);
+        address(k.remote, c.remote);
+        const uint16_t passing = static_cast<uint16_t>(49152 + hash01(static_cast<int64_t>(n), s) * 16000);
+        c.localPort = k.incoming ? k.port : passing;
+        c.remotePort = k.incoming ? passing : k.port;
+        // The machine as a whole has a file copy in flight when its kernel is the one talking.
+        const double rate = p ? p->netBps : 0.0;
+        const double share = rate * k.share * (0.7 + 0.6 * noise(t * 0.5, s + static_cast<uint32_t>(n)));
+        c.txBps = static_cast<float>(share * k.sent);
+        c.rxBps = static_cast<float>(share * (1.0 - k.sent));
+        if (c.txBps + c.rxBps < 600) c.txBps = c.rxBps = 0;
+        out.conns.push_back(c);
+    }
+    // A connection or two caught half way.
+    if (!out.conns.empty() && noise(t * 0.2, s + 90) > 0.55) {
+        proto::Conn c = out.conns[0];
+        c.state = proto::CS_CLOSING;
+        c.localPort = static_cast<uint16_t>(c.localPort + 7);
+        c.rxBps = c.txBps = 0;
+        out.conns.push_back(c);
+    }
+    auto listen = [&](const Listen& l) {
+        const proto::Proc* p = find(l.proc);
+        if (!p && strcmp(l.proc, "System") != 0) return;
+        proto::Conn c;
+        c.udp = l.udp ? 1 : 0;
+        c.pid = p ? p->pid : 4;
+        c.localPort = l.port;
+        if (l.where == 1) address("127.0.0.1", c.local);
+        else if (l.where == 2) address(self.c_str(), c.local);
+        out.conns.push_back(c);
+        if (l.where != 2) {   // and the same again on IPv6
+            c.v6 = 1;
+            memset(c.local, 0, sizeof(c.local));
+            if (l.where == 1) c.local[15] = 1;
+            out.conns.push_back(c);
+        }
+    };
+    for (auto& l : everywhere) listen(l);
+    for (auto& l : own[pi]) listen(l);
 }
 
 // Hardware health for the invented machines: mostly boring, as it should be,
@@ -399,7 +662,10 @@ inline void health(int pi, proto::Health& out) {
 
     for (size_t g = 0; g < p.gpus.size(); g++) {
         const uint8_t idx = static_cast<uint8_t>(g);
-        if (strstr(p.gpus[g].name, "Intel")) continue;   // integrated: nothing on the bus to report
+        if (strstr(p.gpus[g].name, "Intel")) {   // integrated: nothing on the bus to report
+            add(HG_GPU, idx, HL_FINE, "Driver", std::string("32.0.101.6987") + DOT + "2026-09-30" + DOT + "Intel Corporation");
+            continue;
+        }
         const bool gen5 = strstr(p.gpus[g].name, "50") != nullptr;
         if (pi == 1 && g == 1)
             add(HG_GPU, idx, HL_WARN, "PCIe link", "gen5 x8 of gen5 x16", linkNote);
@@ -408,6 +674,9 @@ inline void health(int pi, proto::Health& out) {
         int window = 1;
         while (window < p.gpus[g].vramGb) window *= 2;
         add(HG_GPU, idx, HL_FINE, "Resizable BAR", "on (" + std::to_string(window) + " GB window)");
+        // The streaming PC is a few releases behind, as streaming PCs are.
+        add(HG_GPU, idx, HL_FINE, "Driver",
+            std::string(pi == 2 ? "566.36 (32.0.15.6636)" : "591.44 (32.0.15.9144)") + DOT + (pi == 2 ? "2025-12-03" : "2026-11-18") + DOT + "NVIDIA");
     }
 
     if (pi == 3) {
@@ -419,6 +688,9 @@ inline void health(int pi, proto::Health& out) {
         add(HG_STORAGE, 3, HL_BAD, "Disk 3 health", std::string("SMART predicts failure") + DOT + "41" + DEG,
             "The drive expects to fail. Back it up and replace it.");
         add(HG_STORAGE, 4, HL_FINE, "Disk 4 health", std::string("SMART reports no problem") + DOT + "34" + DEG);
+        add(HG_STORAGE, HEALTH_ALL, HL_FINE, "Driver", std::string("Standard NVM Express Controller") + DOT + "10.0.26100.7171" + DOT + "Microsoft");
+        add(HG_STORAGE, HEALTH_ALL, HL_FINE, "Driver",
+            std::string("Broadcom MegaRAID SAS 9560-8i") + DOT + "7.728.2.0" + DOT + "2026-05-14" + DOT + "Broadcom Inc");
     } else {
         static const int wear[3][2] = {{3, 1}, {7, 12}, {9, 2}};
         static const int temp[3][2] = {{44, 41}, {52, 47}, {46, 39}};
@@ -429,6 +701,7 @@ inline void health(int pi, proto::Health& out) {
             add(HG_STORAGE, static_cast<uint8_t>(k), HL_FINE, ("Disk " + n + " health").c_str(),
                 std::to_string(wear[pi][k]) + "% of rated life used" + DOT + "spare 100%" + DOT + std::to_string(temp[pi][k]) + DEG);
         }
+        add(HG_STORAGE, HEALTH_ALL, HL_FINE, "Driver", std::string("Standard NVM Express Controller") + DOT + "10.0.26200.7462" + DOT + "Microsoft");
     }
 
     static const char* nic[4] = {"10 Gbps \xC2\xB7 Marvell AQtion 10Gbit Network Adapter", "10 Gbps \xC2\xB7 Intel(R) Ethernet Controller X550",
@@ -439,14 +712,27 @@ inline void health(int pi, proto::Health& out) {
     out.items.back().headline = 1;
     add(HG_NETWORK, HEALTH_ALL, HL_FINE, "Errors", pi == 3 ? std::string("0 received, 0 sent") + DOT + "discards 71812 in, 0 out (since boot)" : "none");
     add(HG_NETWORK, HEALTH_ALL, HL_FINE, "PCIe link", pi == 2 ? "gen2 x1" : "gen3 x4");
+    static const char* nicDriver[4] = {"3.1.10.0 \xC2\xB7 2026-03-02 \xC2\xB7 Marvell", "4.1.254.0 \xC2\xB7 2026-01-19 \xC2\xB7 Intel",
+                                       "10.76.1021.2025 \xC2\xB7 2025-10-21 \xC2\xB7 Realtek", "1.19.196.0 \xC2\xB7 2026-04-08 \xC2\xB7 Intel"};
+    add(HG_NETWORK, HEALTH_ALL, HL_FINE, "Driver", nicDriver[pi]);
     add(HG_NETWORK, HEALTH_ALL, HL_FINE, "TCP retransmits", pi == 0 ? "0.2% of segments sent (1/s)" : "0.0% of segments sent (0/s)");
 
     add(HG_SYSTEM, HEALTH_ALL, HL_FINE, "Hardware errors", "none logged since boot");
+    if (pi == 2)
+        add(HG_SYSTEM, HEALTH_ALL, HL_WARN, "Device", "Elgato Game Capture HD60 X cannot start (code 10)",
+            "Device Manager marks this device with a warning. Its Properties page says more.");
+    else
+        add(HG_SYSTEM, HEALTH_ALL, HL_FINE, "Devices", "all working");
     add(HG_SYSTEM, HEALTH_ALL, pi == 3 ? HL_NOTE : HL_FINE, "Restart pending", pi == 3 ? "yes" : "no",
         pi == 3 ? "Windows is waiting for a restart to finish installing updates." : "");
     add(HG_SYSTEM, HEALTH_ALL, HL_FINE, "Power plan", pi == 1 || pi == 3 ? "High performance" : "Balanced");
     add(HG_SYSTEM, HEALTH_ALL, HL_FINE, "Memory integrity", pi == 0 || pi == 3 ? "on" : "off");
     if (pi != 3) add(HG_SYSTEM, HEALTH_ALL, HL_FINE, "GPU scheduling", "hardware-accelerated");
+    static const char* bios[4] = {"1402 \xC2\xB7 2026-08-22 \xC2\xB7 ASUSTeK COMPUTER INC. ProArt X870E-CREATOR WIFI",
+                                  "2.10 \xC2\xB7 2026-05-06 \xC2\xB7 ASRock TRX50 WS",
+                                  "F7 \xC2\xB7 2025-02-11 \xC2\xB7 Gigabyte Technology Co., Ltd. Z790 AORUS ELITE AX",
+                                  "2.6 \xC2\xB7 2026-02-27 \xC2\xB7 Supermicro X12STH-F"};
+    add(HG_SYSTEM, HEALTH_ALL, HL_FINE, "BIOS", bios[pi]);
 }
 
 // Worker for one invented machine: back-fill a few minutes of history, then
@@ -466,6 +752,9 @@ inline void loop(Host* h, int pi) {
     }
     slow(pi, start, f, sl, h->purgeAt.load());
     h->onSlow(sl);
+    proto::Net nt;
+    net(pi, start, sl, nt);
+    h->onNet(nt);
     proto::Health hl;
     health(pi, hl);
     h->onHealth(hl);
@@ -483,6 +772,8 @@ inline void loop(Host* h, int pi) {
             nextSlow = t + 1.0;
             slow(pi, t, f, sl, h->purgeAt.load());
             h->onSlow(sl);
+            net(pi, t, sl, nt);
+            h->onNet(nt);
         }
     }
 }

@@ -25,7 +25,7 @@ struct Props {
 
 // Features counted at most once per session (detailed tier only).
 enum class Use {
-    FilesView, HealthView, HeatMap, PaneMoved, PaneResized, PaneHidden, LayoutReset, Settings, EndProcess, ClearStandby,
+    FilesView, HealthView, ConnectionsView, HeatMap, PaneMoved, PaneResized, PaneHidden, LayoutReset, Settings, EndProcess, ClearStandby,
     MachineAdded, MachineRemoved, SetupSsh, SetupWinRm, Elevate, SshSession, WinRmSession, Count
 };
 

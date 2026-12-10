@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <winioctl.h>
+#include <winsvc.h>
 #include <psapi.h>
 #include <iphlpapi.h>
 #include <dxgi.h>
@@ -105,6 +106,28 @@ constexpr ULONG kSystemProcessorPerformanceInformation = 8;
 constexpr ULONG kSystemProcessInformation = 5;
 constexpr ULONG kSystemMemoryListInformation = 80;
 constexpr ULONG kMemoryPurgeStandbyList = 4;   // SYSTEM_MEMORY_LIST_COMMAND
+constexpr ULONG kProcessCommandLineInformation = 60;
+
+// The command line a process was started with. Windows gives it to anyone who
+// may look at the process at all; a protected process gives nothing.
+std::string commandLine(HANDLE process) {
+    ULONG need = 0;
+    NtQueryInformationProcess(process, static_cast<PROCESSINFOCLASS>(kProcessCommandLineInformation), nullptr, 0, &need);
+    if (need < sizeof(UNICODE_STRING) || need > (1u << 17)) return {};
+    std::vector<uint8_t> buf(need + sizeof(wchar_t));
+    if (!NT_SUCCESS(NtQueryInformationProcess(process, static_cast<PROCESSINFOCLASS>(kProcessCommandLineInformation), buf.data(),
+                                              need, &need)))
+        return {};
+    const UNICODE_STRING* us = reinterpret_cast<const UNICODE_STRING*>(buf.data());
+    if (!us->Buffer || !us->Length) return {};
+    return utf8(us->Buffer, std::min<int>(us->Length / sizeof(wchar_t), 2000));
+}
+
+std::string imagePath(HANDLE process) {
+    wchar_t path[1024];
+    DWORD n = 1024;
+    return QueryFullProcessImageNameW(process, 0, path, &n) ? utf8(path, static_cast<int>(n)) : std::string();
+}
 
 bool enablePrivilege(const wchar_t* name) {
     HANDLE tok = nullptr;
@@ -147,6 +170,7 @@ struct Adapter {
     float load = 0;       // recent peak utilisation; written by the fast thread, glanced at by the health thread
     D3DKMT_HANDLE handle = 0;
     uint32_t nodes = 0, segments = 0;
+    std::vector<uint8_t> shared;       // per memory segment: 1 = ordinary RAM lent to the card, not its own memory
     std::vector<std::string> engines;
     // fast thread only
     std::vector<int64_t> prevRun, prevQpc;
@@ -163,6 +187,8 @@ struct Disk {
     int number = 0;   // as in \\.\PhysicalDriveN
     std::string name;
     int64_t prevRead = 0, prevWrite = 0, prevIdle = 0, prevQuery = 0;
+    int64_t prevBusy = 0, prevCount = 0;   // time spent on transfers, and how many there were
+    double busy = 0, count = 0;            // the same over the last second or so, fading out
     bool primed = false;
 };
 
@@ -170,8 +196,12 @@ struct ProcPrev {
     int64_t createTime = 0;
     int64_t cpuTime = 0;
     int64_t ioBytes = 0;
+    uint32_t hardFaults = 0;
     std::vector<int64_t> gpuRun;   // flat across adapters/nodes; empty = not a GPU client
     bool seen = false;
+    // Who it is: worked out once, sent once (again if its services change).
+    bool known = false, described = false;
+    std::string user, command, services;
 };
 
 }  // namespace
@@ -216,6 +246,74 @@ struct Collector::Impl {
     std::vector<uint8_t> procBuf;
     std::unordered_map<uint32_t, ProcPrev> procs;
     int64_t slowPrevQpc = 0;
+    SC_HANDLE scm = nullptr;
+    bool scmTried = false;
+    int64_t servicesAt = 0;
+    std::unordered_map<uint32_t, std::string> services;   // process id -> "name<TAB>display name" lines
+    std::unordered_map<std::string, std::string> accounts;   // SID bytes -> account name
+    std::wstring computer;
+
+    // Which running services live in which process. Asked every ten seconds.
+    void readServices() {
+        if (!scmTried) {
+            scmTried = true;
+            scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
+            wchar_t name[MAX_COMPUTERNAME_LENGTH + 1];
+            DWORD n = MAX_COMPUTERNAME_LENGTH + 1;
+            if (GetComputerNameW(name, &n)) computer.assign(name, n);
+        }
+        const int64_t now = qpc();
+        if (!scm || (servicesAt && (now - servicesAt) / qpcFreq < 10.0)) return;
+        servicesAt = now;
+        std::vector<uint8_t> buf(256 << 10);
+        DWORD need = 0, count = 0, resume = 0;
+        services.clear();
+        for (int round = 0; round < 8; round++) {
+            const BOOL ok = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, buf.data(),
+                                                  static_cast<DWORD>(buf.size()), &need, &count, &resume, nullptr);
+            if (!ok && GetLastError() != ERROR_MORE_DATA) break;
+            const ENUM_SERVICE_STATUS_PROCESSW* e = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buf.data());
+            for (DWORD i = 0; i < count; i++) {
+                const DWORD pid = e[i].ServiceStatusProcess.dwProcessId;
+                if (!pid) continue;
+                std::string& list = services[pid];
+                if (list.size() > 3000) continue;
+                if (!list.empty()) list += '\n';
+                list += utf8(e[i].lpServiceName) + '\t' + utf8(e[i].lpDisplayName);
+            }
+            if (ok) break;
+        }
+    }
+
+    // The account a process runs as. Looked up once per account.
+    std::string accountOf(HANDLE process) {
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(process, TOKEN_QUERY, &tok)) return {};
+        alignas(8) uint8_t buf[256];
+        DWORD n = 0;
+        std::string out;
+        if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &n)) {
+            PSID sid = reinterpret_cast<TOKEN_USER*>(buf)->User.Sid;
+            const std::string key(reinterpret_cast<const char*>(sid), GetLengthSid(sid));
+            auto it = accounts.find(key);
+            if (it == accounts.end()) {
+                wchar_t name[256], domain[256];
+                DWORD nn = 256, nd = 256;
+                SID_NAME_USE use;
+                std::string who;
+                if (LookupAccountSidW(nullptr, sid, name, &nn, domain, &nd, &use)) {
+                    // The machine's own accounts and the built-in ones need no prefix.
+                    if (nd && _wcsicmp(domain, computer.c_str()) != 0 && _wcsicmp(domain, L"NT AUTHORITY") != 0)
+                        who = utf8(domain, static_cast<int>(nd)) + "\\";
+                    who += utf8(name, static_cast<int>(nn));
+                }
+                it = accounts.emplace(key, who).first;
+            }
+            out = it->second;
+        }
+        CloseHandle(tok);
+        return out;
+    }
 
     int64_t qpc() const {
         LARGE_INTEGER q;
@@ -344,6 +442,14 @@ struct Collector::Impl {
                 if (nm.empty()) nm = "Engine " + std::to_string(n);
                 ad.engines.push_back(nm);
             }
+            ad.shared.assign(ad.segments, 0);
+            for (uint32_t sgi = 0; sgi < ad.segments; sgi++) {
+                D3DKMT_QUERYSTATISTICS seg{};
+                seg.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+                seg.AdapterLuid = ad.luid;
+                seg.QuerySegment.SegmentId = sgi;
+                if (NT_SUCCESS(D3DKMTQueryStatistics(&seg)) && seg.QueryResult.SegmentInformation.Aperture) ad.shared[sgi] = 1;
+            }
             ad.prevRun.assign(ad.nodes, 0);
             ad.prevQpc.assign(ad.nodes, 0);
             ad.util.assign(ad.nodes, 0.f);
@@ -447,6 +553,7 @@ Collector::~Collector() {
     }
     for (auto& k : d->disks)
         if (k.h != INVALID_HANDLE_VALUE) CloseHandle(k.h);
+    if (d->scm) CloseServiceHandle(d->scm);
 }
 
 const std::vector<float>& Collector::tickCores() const { return d->tickCores; }
@@ -636,6 +743,18 @@ void Collector::sampleFast(proto::Fast& out) {
             double di = double(dp.IdleTime.QuadPart - k.prevIdle);
             if (dq > 0) o.active = static_cast<float>(std::clamp(1.0 - di / dq, 0.0, 1.0) * 100.0);
         }
+        // How long a transfer takes, averaged over the transfers of the last
+        // second or so: the figure that tells a busy disk from one that cannot keep up.
+        const int64_t busy = dp.ReadTime.QuadPart + dp.WriteTime.QuadPart;
+        const int64_t count = int64_t(dp.ReadCount) + int64_t(dp.WriteCount);
+        if (k.primed && dt > 0) {
+            const double keep = std::exp(-dt);
+            k.busy = k.busy * keep + double(std::max<int64_t>(0, busy - k.prevBusy));
+            k.count = k.count * keep + double(std::max<int64_t>(0, count - k.prevCount));
+            if (k.count >= 0.5) o.responseMs = static_cast<float>(k.busy / k.count / 1e4);   // from 100 ns units
+        }
+        k.prevBusy = busy;
+        k.prevCount = count;
         k.prevRead = dp.BytesRead.QuadPart;
         k.prevWrite = dp.BytesWritten.QuadPart;
         k.prevIdle = dp.IdleTime.QuadPart;
@@ -750,6 +869,13 @@ void Collector::sampleSlow(proto::Slow& out) {
     }
 
     for (auto& kv : s.procs) kv.second.seen = false;
+    s.readServices();
+    {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        out.clock = ((uint64_t(ft.dwHighDateTime) << 32 | ft.dwLowDateTime) - 116444736000000000ull) / 10000000ull;
+    }
+    double faults = 0;
 
     const uint8_t* p = s.procBuf.data();
     for (;;) {
@@ -759,6 +885,7 @@ void Collector::sampleSlow(proto::Slow& out) {
             proto::Proc pr;
             pr.pid = pid;
             pr.threads = pi2->NumberOfThreads;
+            pr.handles = pi2->HandleCount;
             pr.mem = static_cast<uint64_t>(pi2->WorkingSetPrivateSize.QuadPart);
             if (pi2->ImageName.Buffer && pi2->ImageName.Length)
                 pr.name = utf8(pi2->ImageName.Buffer, pi2->ImageName.Length / sizeof(wchar_t));
@@ -777,7 +904,10 @@ void Collector::sampleSlow(proto::Slow& out) {
                 pr.cpu = static_cast<float>(
                     std::clamp((cpuTime - prev.cpuTime) / (dt * 1e7 * s.ncpu) * 100.0, 0.0, 100.0));
                 pr.ioBps = static_cast<float>(std::max<int64_t>(0, ioBytes - prev.ioBytes) / dt);
+                if (pi2->HardFaultCount >= prev.hardFaults) pr.faults = static_cast<float>((pi2->HardFaultCount - prev.hardFaults) / dt);
+                faults += pr.faults;
             }
+            prev.hardFaults = pi2->HardFaultCount;
             if (haveIo) {
                 auto it = io.procs.find(pid);
                 if (it != io.procs.end()) {
@@ -792,9 +922,45 @@ void Collector::sampleSlow(proto::Slow& out) {
             prev.ioBytes = ioBytes;
             prev.seen = true;
 
+            const bool wantGpu = s.totalNodes && pid != 4;
+            // The graphics queries want the fuller of the two "may look" rights (the lesser one gets
+            // "invalid parameter" on current Windows); the lesser still gives the user and command line.
+            HANDLE h = nullptr;
+            if ((wantGpu || !prev.known) && pid != 4) {
+                h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
+                if (!h) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            }
+
+            // ---- who it is: once per process, and sent once ----
+            if (!prev.known) {
+                prev.known = true;
+                if (pid == 4) {
+                    prev.user = "SYSTEM";
+                } else if (h) {
+                    prev.user = s.accountOf(h);
+                    prev.command = commandLine(h);
+                    if (prev.command.empty()) prev.command = imagePath(h);
+                }
+            }
+            {
+                auto sv = s.services.find(pid);
+                static const std::string none;
+                const std::string& hosts = sv != s.services.end() ? sv->second : none;
+                if (!prev.described || prev.services != hosts) {
+                    prev.described = true;
+                    prev.services = hosts;
+                    pr.described = 1;
+                    pr.parent = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pi2->InheritedFromUniqueProcessId));
+                    const uint64_t created = static_cast<uint64_t>(pi2->CreateTime.QuadPart);
+                    pr.started = created > 116444736000000000ull ? (created - 116444736000000000ull) / 10000000ull : 0;
+                    pr.user = prev.user;
+                    pr.command = prev.command;
+                    pr.services = hosts;
+                }
+            }
+
             // ---- per-process GPU: running time on each engine it has a context on ----
-            if (s.totalNodes && pid != 4) {
-                HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (wantGpu) {
                 if (h) {
                     bool client = false;
                     float best = 0;
@@ -826,12 +992,23 @@ void Collector::sampleSlow(proto::Slow& out) {
                             }
                             prev.gpuRun[flat] = run;
                         }
+                        // ... and how much of the card's own memory it holds.
+                        for (uint32_t sgi = 0; sgi < a.segments; sgi++) {
+                            if (a.shared[sgi]) continue;
+                            D3DKMT_QUERYSTATISTICS qm{};
+                            qm.Type = D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT;
+                            qm.AdapterLuid = a.luid;
+                            qm.hProcess = h;
+                            qm.QueryProcessSegment.SegmentId = sgi;
+                            if (NT_SUCCESS(D3DKMTQueryStatistics(&qm)))
+                                pr.gpuMem += qm.QueryResult.ProcessSegmentInformation.BytesCommitted;
+                        }
                     }
                     if (!client) prev.gpuRun.clear();
                     pr.gpu = best;
-                    CloseHandle(h);
                 }
             }
+            if (h) CloseHandle(h);
             out.procs.push_back(std::move(pr));
         }
         if (!pi2->NextEntryOffset) break;
@@ -842,6 +1019,155 @@ void Collector::sampleSlow(proto::Slow& out) {
         if (!it->second.seen) it = s.procs.erase(it); else ++it;
     }
     if (haveIo) s.retransSeq = io.seq;   // each window's retransmits are counted once
+    out.hardFaults = static_cast<float>(faults);
+}
+
+// Every TCP connection and every bound port, with its owner. The tables are
+// Windows' own and need no special rights; the rates come from the trace.
+void Collector::sampleNet(proto::Net& out) {
+    Impl& s = *d;
+    out = proto::Net{};
+    out.rates = s.io.status() == IoTrace::Running ? 1 : 0;
+
+    IoWindow io;
+    std::unordered_map<std::string, const IoConn*> byEnds;   // TCP: both ends
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> byPort;   // UDP: owner and local port -> sent, received
+    auto ends = [](bool v6, uint16_t lport, uint16_t rport, const uint8_t* local, const uint8_t* remote) {
+        std::string k(1, v6 ? '6' : '4');
+        k.append(reinterpret_cast<const char*>(&lport), 2);
+        k.append(reinterpret_cast<const char*>(&rport), 2);
+        k.append(reinterpret_cast<const char*>(local), v6 ? 16 : 4);
+        k.append(reinterpret_cast<const char*>(remote), v6 ? 16 : 4);
+        return k;
+    };
+    if (out.rates && s.io.latest(io)) {
+        for (const IoConn& c : io.conns) {
+            if (c.udp) {
+                auto& sum = byPort[(uint64_t(c.pid) << 16) | c.localPort];
+                sum.first += c.sent;
+                sum.second += c.received;
+            } else {
+                byEnds[ends(c.v6, c.localPort, c.remotePort, c.local, c.remote)] = &c;
+            }
+        }
+        // The trace is read as naming this machine's end second. Should a Windows build name
+        // the ends the other way round, the same conversation is still found, by its owner.
+        for (const IoConn& c : io.conns)
+            if (!c.udp) byEnds.emplace(ends(c.v6, c.remotePort, c.localPort, c.remote, c.local), &c);
+    }
+    const double secs = io.seconds > 0 ? io.seconds : 1.0;
+    auto port = [](DWORD networkOrder) { return static_cast<uint16_t>(((networkOrder & 0xFF) << 8) | ((networkOrder >> 8) & 0xFF)); };
+    auto tcpState = [](DWORD st, uint8_t& out) {
+        switch (st) {
+            case MIB_TCP_STATE_LISTEN: out = proto::CS_LISTEN; return true;
+            case MIB_TCP_STATE_ESTAB: out = proto::CS_OPEN; return true;
+            case MIB_TCP_STATE_SYN_SENT: case MIB_TCP_STATE_SYN_RCVD: out = proto::CS_OPENING; return true;
+            case MIB_TCP_STATE_FIN_WAIT1: case MIB_TCP_STATE_FIN_WAIT2: case MIB_TCP_STATE_CLOSE_WAIT: out = proto::CS_CLOSING; return true;
+            default: return false;   // closed, or only waiting out the clock before the port is reused
+        }
+    };
+    auto tcpRates = [&](proto::Conn& c) {
+        if (byEnds.empty() || c.state == proto::CS_LISTEN) return;
+        auto it = byEnds.find(ends(c.v6 != 0, c.localPort, c.remotePort, c.local, c.remote));
+        if (it == byEnds.end()) return;
+        // Both ends of a connection within this machine are listed, each with its own owner.
+        const bool within = c.v6 ? memcmp(c.local, c.remote, 16) == 0 : c.local[0] == 127 || memcmp(c.local, c.remote, 4) == 0;
+        if (within && it->second->pid != c.pid) return;
+        c.txBps = static_cast<float>(it->second->sent / secs);
+        c.rxBps = static_cast<float>(it->second->received / secs);
+    };
+    auto udpRates = [&](proto::Conn& c) {
+        auto it = byPort.find((uint64_t(c.pid) << 16) | c.localPort);
+        if (it == byPort.end()) return;
+        c.txBps = static_cast<float>(it->second.first / secs);
+        c.rxBps = static_cast<float>(it->second.second / secs);
+    };
+    // Each table is asked for twice at most: once for its size, once for the rows.
+    std::vector<uint8_t> buf(64 << 10);
+    auto table = [&](bool tcp, ULONG family) -> bool {
+        for (int round = 0; round < 3; round++) {
+            DWORD size = static_cast<DWORD>(buf.size());
+            const DWORD e = tcp ? GetExtendedTcpTable(buf.data(), &size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0)
+                                : GetExtendedUdpTable(buf.data(), &size, FALSE, family, UDP_TABLE_OWNER_PID, 0);
+            if (e == NO_ERROR) return true;
+            if (e != ERROR_INSUFFICIENT_BUFFER) return false;
+            buf.resize(size + (16 << 10));
+        }
+        return false;
+    };
+
+    if (table(true, AF_INET)) {
+        const MIB_TCPTABLE_OWNER_PID* t = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < t->dwNumEntries; i++) {
+            const MIB_TCPROW_OWNER_PID& r = t->table[i];
+            proto::Conn c;
+            if (!tcpState(r.dwState, c.state)) continue;
+            c.pid = r.dwOwningPid;
+            c.localPort = port(r.dwLocalPort);
+            memcpy(c.local, &r.dwLocalAddr, 4);
+            if (c.state != proto::CS_LISTEN) {
+                c.remotePort = port(r.dwRemotePort);
+                memcpy(c.remote, &r.dwRemoteAddr, 4);
+            }
+            tcpRates(c);
+            out.conns.push_back(c);
+        }
+    }
+    if (table(true, AF_INET6)) {
+        const MIB_TCP6TABLE_OWNER_PID* t = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < t->dwNumEntries; i++) {
+            const MIB_TCP6ROW_OWNER_PID& r = t->table[i];
+            proto::Conn c;
+            c.v6 = 1;
+            if (!tcpState(r.dwState, c.state)) continue;
+            c.pid = r.dwOwningPid;
+            c.localPort = port(r.dwLocalPort);
+            memcpy(c.local, r.ucLocalAddr, 16);
+            if (c.state != proto::CS_LISTEN) {
+                c.remotePort = port(r.dwRemotePort);
+                memcpy(c.remote, r.ucRemoteAddr, 16);
+            }
+            tcpRates(c);
+            out.conns.push_back(c);
+        }
+    }
+    if (table(false, AF_INET)) {
+        const MIB_UDPTABLE_OWNER_PID* t = reinterpret_cast<const MIB_UDPTABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < t->dwNumEntries; i++) {
+            const MIB_UDPROW_OWNER_PID& r = t->table[i];
+            proto::Conn c;
+            c.udp = 1;
+            c.pid = r.dwOwningPid;
+            c.localPort = port(r.dwLocalPort);
+            memcpy(c.local, &r.dwLocalAddr, 4);
+            udpRates(c);
+            out.conns.push_back(c);
+        }
+    }
+    if (table(false, AF_INET6)) {
+        const MIB_UDP6TABLE_OWNER_PID* t = reinterpret_cast<const MIB_UDP6TABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < t->dwNumEntries; i++) {
+            const MIB_UDP6ROW_OWNER_PID& r = t->table[i];
+            proto::Conn c;
+            c.udp = 1;
+            c.v6 = 1;
+            c.pid = r.dwOwningPid;
+            c.localPort = port(r.dwLocalPort);
+            memcpy(c.local, r.ucLocalAddr, 16);
+            udpRates(c);
+            out.conns.push_back(c);
+        }
+    }
+
+    // A machine with tens of thousands of connections: send the ones carrying
+    // something, then the listeners, and say how many were left out.
+    const size_t kMost = 3000;
+    if (out.conns.size() > kMost) {
+        auto rank = [](const proto::Conn& c) { return c.rxBps + c.txBps > 0 ? 0 : (c.state == proto::CS_LISTEN && !c.udp) ? 1 : 2; };
+        std::stable_sort(out.conns.begin(), out.conns.end(), [&](const proto::Conn& a, const proto::Conn& b) { return rank(a) < rank(b); });
+        out.dropped = static_cast<uint32_t>(out.conns.size() - kMost);
+        out.conns.resize(kMost);
+    }
 }
 
 void Collector::sampleHealth(proto::Health& out) {

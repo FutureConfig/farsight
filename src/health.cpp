@@ -38,6 +38,9 @@ const DEVPROPKEY kCurLinkSpeed = {kPciProps, 9}, kCurLinkWidth = {kPciProps, 10}
                  kMaxLinkWidth = {kPciProps, 12};
 const DEVPROPKEY kDeviceClass = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 9};
 const DEVPROPKEY kInstanceId = {{0x78c34fc8, 0x104a, 0x4aca, {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}}, 256};
+const GUID kDriverProps = {0xa8b865dd, 0x2e3d, 0x4094, {0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6}};
+const DEVPROPKEY kDriverDate = {kDriverProps, 2}, kDriverVersion = {kDriverProps, 3}, kDriverProvider = {kDriverProps, 9};
+const DEVPROPKEY kDeviceName = {{0xb725f130, 0x47ef, 0x101a, {0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac}}, 10};
 const GUID kDiskInterface = {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
 const GUID kPowerSaver = {0xa1841308, 0x3541, 0x4fab, {0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a}};
 
@@ -111,6 +114,43 @@ bool propU32(DEVINST inst, const DEVPROPKEY& key, uint32_t& out) {
            type == DEVPROP_TYPE_UINT32;
 }
 
+std::wstring propText(DEVINST inst, const DEVPROPKEY& key) {
+    wchar_t buf[256] = {};
+    DEVPROPTYPE type = 0;
+    ULONG size = sizeof(buf) - sizeof(wchar_t);
+    if (CM_Get_DevNode_PropertyW(inst, &key, &type, reinterpret_cast<PBYTE>(buf), &size, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING)
+        return {};
+    return buf;
+}
+
+// The driver a device runs on: version, date and who wrote it. Empty when the
+// device has none of its own.
+std::string driverText(DEVINST inst, uint32_t vendor = 0) {
+    const std::wstring version = propText(inst, kDriverVersion);
+    if (version.empty()) return {};
+    std::string out = utf8(version.c_str());
+    if (vendor == 0x10DE) {
+        // NVIDIA's own numbering is the last five digits: 32.0.15.6094 is driver 560.94.
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (swscanf_s(version.c_str(), L"%u.%u.%u.%u", &a, &b, &c, &d) == 4 && d <= 9999) {
+            const unsigned n = (c % 10) * 10000 + d;
+            out = fmt("%u.%02u (%s)", n / 100, n % 100, out.c_str());
+        }
+    }
+    const std::wstring provider = propText(inst, kDriverProvider);
+    FILETIME ft{};
+    DEVPROPTYPE type = 0;
+    ULONG size = sizeof(ft);
+    SYSTEMTIME st{};
+    if (CM_Get_DevNode_PropertyW(inst, &kDriverDate, &type, reinterpret_cast<PBYTE>(&ft), &size, 0) == CR_SUCCESS &&
+        type == DEVPROP_TYPE_FILETIME && FileTimeToSystemTime(&ft, &st)) {
+        // The drivers that ship inside Windows all carry the same date, 21 June 2006: it says nothing.
+        if (!(st.wYear == 2006 && st.wMonth == 6 && st.wDay == 21)) out += fmt("%s%04u-%02u-%02u", DOT, st.wYear, st.wMonth, st.wDay);
+    }
+    if (!provider.empty()) out += DOT + utf8(provider.c_str());
+    return out;
+}
+
 bool readLink(DEVINST inst, Link& l) {
     l = Link{};
     if (!propU32(inst, kCurLinkSpeed, l.speed) || !propU32(inst, kCurLinkWidth, l.width)) return false;
@@ -155,6 +195,7 @@ struct PciDev {
     bool hasLink = false;
     uint64_t memRange = 0;
     std::wstring netGuid;            // for a network card: the interface it backs, "{...}"
+    std::string driver;
     bool taken = false;
 };
 
@@ -185,6 +226,7 @@ std::vector<PciDev> scanPci() {
         d.subsys = hexAfter(id, L"SUBSYS_");
         d.revision = hexAfter(id, L"REV_");
         d.hasLink = readLink(d.inst, d.link);
+        d.driver = driverText(d.inst, d.vendor);
         if (d.cls == L"Display") {
             d.memRange = largestMemoryRange(d.inst);
         } else {
@@ -238,6 +280,7 @@ void gpuItems(const health::Context& ctx, std::vector<PciDev>& pci, std::vector<
                                "The card's memory is reached through a small window. Cards from about 2020 on gain a "
                                "little with it on: BIOS settings Above 4G Decoding and Resizable BAR."));
         }
+        if (!dev->driver.empty()) out.push_back(item(proto::HG_GPU, idx, proto::HL_FINE, "Driver", dev->driver));
     }
 }
 
@@ -246,6 +289,7 @@ struct DiskDev {
     std::wstring path;
     Link link;
     bool hasLink = false;
+    std::string controller;   // the storage controller it hangs off, and that controller's driver
 };
 
 std::unordered_map<int, DiskDev> scanDisks() {
@@ -292,11 +336,16 @@ std::unordered_map<int, DiskDev> scanDisks() {
             CM_Get_Device_Interface_PropertyW(p, &kInstanceId, &type, reinterpret_cast<PBYTE>(id), &size, 0) == CR_SUCCESS &&
             CM_Locate_DevNodeW(&inst, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
             // The controller the drive hangs off is a few steps up the tree.
-            for (int up = 0; up < 5 && !d.hasLink; up++) {
+            for (int up = 0; up < 5 && !(d.hasLink && !d.controller.empty()); up++) {
                 DEVINST parent = 0;
                 if (CM_Get_Parent(&parent, inst, 0) != CR_SUCCESS) break;
                 inst = parent;
-                d.hasLink = readLink(inst, d.link);
+                if (!d.hasLink) d.hasLink = readLink(inst, d.link);
+                if (d.controller.empty()) {
+                    const std::wstring cls = propText(inst, kDeviceClass);
+                    const std::string driver = cls == L"SCSIAdapter" || cls == L"HDC" ? driverText(inst) : std::string();
+                    if (!driver.empty()) d.controller = utf8(propText(inst, kDeviceName).c_str()) + DOT + driver;
+                }
             }
         }
         out[static_cast<int>(dn.DeviceNumber)] = std::move(d);
@@ -438,6 +487,118 @@ void storageItems(const health::Context& ctx, std::vector<HealthItem>& out) {
     if (asked && !told)
         out.push_back(item(proto::HG_STORAGE, proto::HEALTH_ALL, proto::HL_FINE, "Drive health",
                            elevated() ? "not reported by these drives or their controller" : "needs administrator rights"));
+    // The controllers behind those drives, each once, with the driver it runs on.
+    std::vector<std::string> controllers;
+    for (size_t i = 0; i < ctx.disks.size(); i++) {
+        auto it = devs.find(ctx.disks[i]);
+        if (it == devs.end() || it->second.controller.empty()) continue;
+        if (std::find(controllers.begin(), controllers.end(), it->second.controller) == controllers.end())
+            controllers.push_back(it->second.controller);
+    }
+    for (auto& c : controllers) out.push_back(item(proto::HG_STORAGE, proto::HEALTH_ALL, proto::HL_FINE, "Driver", c));
+}
+
+// ---- the board and its firmware (SMBIOS) -----------------------------------------
+void biosItem(std::vector<HealthItem>& out) {
+    const DWORD rsmb = 0x52534D42;   // 'RSMB'
+    DWORD n = GetSystemFirmwareTable(rsmb, 0, nullptr, 0);
+    if (n < 12) return;
+    std::vector<uint8_t> buf(n);
+    if (GetSystemFirmwareTable(rsmb, 0, buf.data(), n) != n) return;
+    const uint8_t* p = buf.data() + 8;
+    const uint8_t* end = buf.data() + n;
+    std::string version, date, boardMaker, board, maker, model;
+    while (p + 4 <= end) {
+        const uint8_t t = p[0], len = p[1];
+        if (len < 4 || p + len > end) break;
+        // A structure's text fields are numbers: the nth of the strings that follow it.
+        auto str = [&](int offset) {
+            if (offset >= len || !p[offset]) return std::string();
+            const char* s = reinterpret_cast<const char*>(p + len);
+            for (int k = 1; k < p[offset] && s < reinterpret_cast<const char*>(end) && *s; k++) s += strnlen(s, reinterpret_cast<const char*>(end) - s) + 1;
+            if (s >= reinterpret_cast<const char*>(end)) return std::string();
+            std::string v(s, strnlen(s, reinterpret_cast<const char*>(end) - s));
+            while (!v.empty() && v.back() == ' ') v.pop_back();
+            return v;
+        };
+        if (t == 0 && len >= 9) { version = str(5); date = str(8); }
+        else if (t == 1 && len >= 6) { maker = str(4); model = str(5); }
+        else if (t == 2 && len >= 6) { boardMaker = str(4); board = str(5); }
+        if (t == 127) break;
+        const uint8_t* s = p + len;
+        while (s + 1 < end && (s[0] || s[1])) s++;
+        p = s + 2;
+    }
+    if (version.empty()) return;
+    // Boards sold on their own leave the "system" name as a placeholder; the board's own name is the useful one.
+    auto real = [](const std::string& s) {
+        return !s.empty() && s.find("O.E.M.") == std::string::npos && s.find("System Product") == std::string::npos &&
+               s.find("System manufacturer") == std::string::npos && s.find("Default string") == std::string::npos &&
+               s.find("To be filled") == std::string::npos && s.find("Not Applicable") == std::string::npos;
+    };
+    std::string value = version;
+    unsigned mm = 0, dd = 0, yy = 0;
+    if (sscanf_s(date.c_str(), "%u/%u/%u", &mm, &dd, &yy) == 3 && yy >= 1990) value += fmt("%s%04u-%02u-%02u", DOT, yy, mm, dd);
+    const bool useBoard = real(board);
+    const std::string& who = useBoard ? boardMaker : maker;
+    const std::string& what = useBoard ? board : model;
+    if (real(what)) value += DOT + (real(who) && what.find(who) == std::string::npos ? who + " " : std::string()) + what;
+    out.push_back(item(proto::HG_SYSTEM, proto::HEALTH_ALL, proto::HL_FINE, "BIOS", value));
+}
+
+// ---- devices Windows could not get working -----------------------------------------
+void deviceItems(std::vector<HealthItem>& out) {
+    const ULONG flags = CM_GETIDLIST_FILTER_PRESENT;
+    ULONG len = 0;
+    if (CM_Get_Device_ID_List_SizeW(&len, nullptr, flags) != CR_SUCCESS || len < 2) return;
+    std::vector<wchar_t> list(len + 1, 0);
+    if (CM_Get_Device_ID_ListW(nullptr, list.data(), len, flags) != CR_SUCCESS) return;
+    struct Bad { std::string name; ULONG code; };
+    std::vector<Bad> bad;
+    for (const wchar_t* p = list.data(); *p; p += wcslen(p) + 1) {
+        DEVINST inst = 0;
+        if (CM_Locate_DevNodeW(&inst, const_cast<DEVINSTID_W>(p), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) continue;
+        ULONG status = 0, code = 0;
+        if (CM_Get_DevNode_Status(&status, &code, inst, 0) != CR_SUCCESS || !(status & DN_HAS_PROBLEM)) continue;
+        if (code == CM_PROB_DISABLED) continue;   // switched off on purpose in Device Manager
+        std::string name = utf8(propText(inst, kDeviceName).c_str());
+        bad.push_back({name.empty() ? std::string("Unnamed device") : name, code});
+    }
+    if (bad.empty()) {
+        out.push_back(item(proto::HG_SYSTEM, proto::HEALTH_ALL, proto::HL_FINE, "Devices", "all working"));
+        return;
+    }
+    auto why = [](ULONG code) -> const char* {
+        switch (code) {
+            case 1: return "is not set up correctly";
+            case 3: return "has a damaged driver";
+            case 10: return "cannot start";
+            case 12: return "cannot find the resources it needs";
+            case 14: return "needs a restart";
+            case 18: return "needs its driver reinstalled";
+            case 24: return "is not present or not working";
+            case 28: return "has no driver installed";
+            case 31: return "is not working properly";
+            case 32: return "has its driver disabled";
+            case 37: return "driver failed to start";
+            case 39: return "driver is missing or damaged";
+            case 43: return "stopped after reporting a problem";
+            case 48: return "driver is blocked by Windows";
+            case 52: return "driver signature could not be checked";
+            default: return "has a problem";
+        }
+    };
+    const size_t shown = std::min<size_t>(bad.size(), 4);
+    for (size_t i = 0; i < shown; i++) {
+        // No driver, or waiting for a restart, is common and often harmless; a device that failed is not.
+        const bool mild = bad[i].code == 28 || bad[i].code == 14;
+        out.push_back(item(proto::HG_SYSTEM, proto::HEALTH_ALL, mild ? proto::HL_NOTE : proto::HL_WARN, "Device",
+                           fmt("%s %s (code %lu)", bad[i].name.c_str(), why(bad[i].code), bad[i].code),
+                           i == 0 ? "Device Manager marks this device with a warning. Its Properties page says more." : ""));
+    }
+    if (bad.size() > shown)
+        out.push_back(item(proto::HG_SYSTEM, proto::HEALTH_ALL, proto::HL_NOTE, "Devices",
+                           fmt("%zu more with a problem", bad.size() - shown)));
 }
 
 // ---- memory modules (SMBIOS) ---------------------------------------------------
@@ -569,6 +730,7 @@ bool keyExists(const wchar_t* path) {
 
 void systemItems(std::vector<HealthItem>& out) {
     wheaItem(out);
+    deviceItems(out);
 
     bool restart = keyExists(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired") ||
                    keyExists(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending");
@@ -600,6 +762,7 @@ void systemItems(std::vector<HealthItem>& out) {
                                mode == 2 ? "hardware-accelerated" : "handled by Windows"));
         RegCloseKey(k);
     }
+    biosItem(out);
 }
 
 // ---- AMD RAID (RAIDXpert2) ----------------------------------------------------
@@ -1077,10 +1240,13 @@ void Probe::Impl::network(const Context& ctx, std::vector<HealthItem>& out) {
         const GUID& ig = r.InterfaceGuid;
         swprintf_s(guid, L"{%08lX-%04hX-%04hX-%02X%02X-%02X%02X%02X%02X%02X%02X}", ig.Data1, ig.Data2, ig.Data3, ig.Data4[0],
                    ig.Data4[1], ig.Data4[2], ig.Data4[3], ig.Data4[4], ig.Data4[5], ig.Data4[6], ig.Data4[7]);
-        for (const PciDev& dev : pci)
-            if (dev.cls == L"Net" && dev.hasLink && _wcsicmp(dev.netGuid.c_str(), guid) == 0)
+        for (const PciDev& dev : pci) {
+            if (dev.cls != L"Net" || _wcsicmp(dev.netGuid.c_str(), guid) != 0) continue;
+            if (dev.hasLink)
                 out.push_back(item(proto::HG_NETWORK, proto::HEALTH_ALL, dev.link.level(), who + "PCIe link", dev.link.text(),
                                    dev.link.level() ? kLinkNote : ""));
+            if (!dev.driver.empty()) out.push_back(item(proto::HG_NETWORK, proto::HEALTH_ALL, proto::HL_FINE, who + "Driver", dev.driver));
+        }
     }
     FreeMibTable(tbl);
 

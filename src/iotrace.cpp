@@ -177,6 +177,20 @@ struct Rw {
     uint64_t read = 0, written = 0;
 };
 
+// Who is talking to whom, as a map key: protocol, family, both ports, both addresses.
+struct ConnKey {
+    uint8_t b[38] = {};
+    bool operator==(const ConnKey& o) const { return memcmp(b, o.b, sizeof(b)) == 0; }
+};
+struct ConnKeyHash {
+    size_t operator()(const ConnKey& k) const {
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t c : k.b) h = (h ^ c) * 1099511628211ull;
+        return static_cast<size_t>(h);
+    }
+};
+const size_t kMaxConns = 8192;   // conversations followed per window
+
 }  // namespace
 
 struct IoTrace::Impl {
@@ -192,6 +206,7 @@ struct IoTrace::Impl {
     std::unordered_map<uint32_t, uint32_t> threads;    // thread id -> process id
     std::unordered_map<uint32_t, IoProc> procs;
     std::unordered_map<FileKey, Rw, FileKeyHash> files;
+    std::unordered_map<ConnKey, IoConn, ConnKeyHash> conns;
     int64_t winStart = 0;
     std::vector<std::pair<std::string, std::string>> devices;   // "\Device\HarddiskVolume3" -> "C:"
     int64_t devicesAt = 0;
@@ -319,8 +334,11 @@ struct IoTrace::Impl {
             f.path = dosPath(nameOf(top[i].first.file));
             w.files.push_back(std::move(f));
         }
+        w.conns.reserve(conns.size());
+        for (auto& kv : conns) w.conns.push_back(kv.second);
         procs.clear();
         files.clear();
+        conns.clear();
         cnt.nameMap = names.size() + older.entries.size();
         cnt.threadMap = threads.size();
         std::lock_guard<std::mutex> lk(mu);
@@ -379,13 +397,42 @@ struct IoTrace::Impl {
             }
         } else if (IsEqualGUID(g, kTcpIp) || IsEqualGUID(g, kUdpIp)) {
             // Payload starts with the owning process and the byte count.
-            if (op == 10 || op == 26) procs[u32(0)].netSent += u32(4);            // send, IPv4 and IPv6
-            else if (op == 11 || op == 27) procs[u32(0)].netReceived += u32(4);   // receive
+            const bool send = op == 10 || op == 26, receive = op == 11 || op == 27;   // IPv4 and IPv6
+            if (send) procs[u32(0)].netSent += u32(4);
+            else if (receive) procs[u32(0)].netReceived += u32(4);
             // Data sent again (14, 30) and connection attempts retried (16, 32): both are what
             // the system-wide retransmit counter counts.
             else if ((op == 14 || op == 30 || op == 16 || op == 32) && IsEqualGUID(g, kTcpIp)) procs[u32(0)].retransmits++;
             else return;
             cnt.net++;
+            if (send || receive) {
+                // Then the two ends: the far address, this machine's, the far
+                // port, this machine's (ports in network order). "Source" in
+                // these events is taken to be the local end whichever way the
+                // data went; the collector also tries the other reading.
+                const bool v6 = op >= 26;
+                const int alen = v6 ? 16 : 4, ports = 8 + 2 * alen;
+                if (ports + 4 > len) return;
+                ConnKey k;
+                k.b[0] = IsEqualGUID(g, kUdpIp) ? 1 : 0;
+                k.b[1] = v6 ? 1 : 0;
+                memcpy(k.b + 2, d + ports, 4);              // both ports, as logged
+                memcpy(k.b + 6, d + 8, 2 * alen);           // both addresses, as logged
+                auto it = conns.find(k);
+                if (it == conns.end()) {
+                    if (conns.size() >= kMaxConns) return;
+                    IoConn c;
+                    c.udp = k.b[0];
+                    c.v6 = k.b[1];
+                    c.pid = u32(0);
+                    memcpy(c.remote, d + 8, alen);
+                    memcpy(c.local, d + 8 + alen, alen);
+                    c.remotePort = static_cast<uint16_t>((d[ports] << 8) | d[ports + 1]);
+                    c.localPort = static_cast<uint16_t>((d[ports + 2] << 8) | d[ports + 3]);
+                    it = conns.emplace(k, c).first;
+                }
+                (send ? it->second.sent : it->second.received) += u32(4);
+            }
         } else if (IsEqualGUID(g, kThread)) {
             if (op == 1 || op == 3) threads[u32(4)] = u32(0);   // started, or already running
             else if (op == 2 || op == 4) threads.erase(u32(4));

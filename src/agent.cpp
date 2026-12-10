@@ -9,6 +9,7 @@
 //   farsight-agent --dump  [intervalMs]       human-readable, for diagnostics
 //   farsight-agent --iodump                   ten seconds of the disk/network trace
 //   farsight-agent --healthdump               the hardware health checks, as text
+//   farsight-agent --whodump                  who each process is, and the connection table
 //   farsight-agent --raidparse <file>         what the health view makes of a saved `rcadm -M -qa` report
 //
 //   farsight-agent --purge-standby            empty the standby list and exit (WinRM,
@@ -46,6 +47,20 @@ static BOOL WINAPI onConsoleClose(DWORD) {
     return FALSE;
 }
 
+static std::string addrText(const uint8_t* a, bool v6) {
+    char buf[64];
+    if (!v6) {
+        snprintf(buf, sizeof(buf), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+        return buf;
+    }
+    std::string s;
+    for (int i = 0; i < 16; i += 2) {
+        snprintf(buf, sizeof(buf), "%s%x", i ? ":" : "", (a[i] << 8) | a[i + 1]);
+        s += buf;
+    }
+    return s;
+}
+
 static int ioDump() {
     IoTrace t;
     printf("status=%d (0 running, 1 needs administrator, 2 unavailable)\n", t.status());
@@ -68,6 +83,13 @@ static int ioDump() {
         for (size_t k = 0; k < w.files.size() && k < 12; k++)
             printf("  file pid %6u r=%8llu w=%8llu %s\n", w.files[k].pid, w.files[k].read, w.files[k].written,
                    w.files[k].path.c_str());
+        size_t shown = 0;
+        for (auto& k : w.conns) {
+            if (k.sent + k.received < 2048 || shown++ >= 12) continue;
+            printf("  %s pid %6u local %s:%u remote %s:%u sent=%llu received=%llu\n", k.udp ? "udp" : "tcp", k.pid,
+                   addrText(k.local, k.v6 != 0).c_str(), k.localPort, addrText(k.remote, k.v6 != 0).c_str(), k.remotePort, k.sent,
+                   k.received);
+        }
     }
     return 0;
 }
@@ -177,9 +199,14 @@ static void parentWatchThread() {
 
 static void slowThread(Collector* c) {
     proto::Slow s;
-    for (;;) {
+    proto::Net net;
+    for (unsigned tick = 0;; tick++) {
         c->sampleSlow(s);
         writeAll(proto::frame(proto::F_SLOW, s));
+        if (tick % 2 == 0) {   // connections come and go more slowly than they are worth sending
+            c->sampleNet(net);
+            writeAll(proto::frame(proto::F_NET, net));
+        }
         Sleep(1000);
     }
 }
@@ -290,8 +317,8 @@ static int dump(int intervalMs) {
             printf("\n");
         }
         for (size_t k = 0; k < fs.disks.size(); k++)
-            printf("  disk%zu r=%.0f w=%.0f B/s active=%.1f%%\n", k, fs.disks[k].readBps, fs.disks[k].writeBps,
-                   fs.disks[k].active);
+            printf("  disk%zu r=%.0f w=%.0f B/s active=%.1f%% response=%.2f ms\n", k, fs.disks[k].readBps, fs.disks[k].writeBps,
+                   fs.disks[k].active, fs.disks[k].responseMs);
     }
     Sleep(1000);
     QueryPerformanceCounter(&a);
@@ -307,10 +334,51 @@ static int dump(int intervalMs) {
     else
         printf("  memory: no breakdown available  can clear standby=%d\n", sl.canPurge);
     for (auto& v : sl.vols) printf("  vol %s %.0f/%.0f GB free\n", v.name.c_str(), v.free / 1073741824.0, v.total / 1073741824.0);
+    printf("  hard faults=%.0f/s\n", sl.hardFaults);
     for (auto& p : sl.procs)
-        if (p.cpu >= 0.5f || p.gpu >= 0.5f)
-            printf("  %6u %-32s cpu=%5.1f gpu=%5.1f mem=%7.1f MB io=%.0f B/s\n", p.pid, p.name.c_str(), p.cpu, p.gpu,
-                   p.mem / 1048576.0, p.ioBps);
+        if (p.cpu >= 0.5f || p.gpu >= 0.5f || p.gpuMem >= (16u << 20) || p.faults >= 1)
+            printf("  %6u %-32s cpu=%5.1f gpu=%5.1f vram=%7.1f MB mem=%7.1f MB io=%.0f B/s faults=%.0f/s handles=%u\n", p.pid,
+                   p.name.c_str(), p.cpu, p.gpu, p.gpuMem / 1048576.0, p.mem / 1048576.0, p.ioBps, p.faults, p.handles);
+    return 0;
+}
+
+// Who each process is, and the connection table: what --dump has no room for.
+static int whoDump() {
+    Collector c;
+    proto::Slow sl;
+    c.sampleSlow(sl);   // the first look describes every process
+    size_t described = 0, withUser = 0, withCommand = 0, withServices = 0;
+    for (auto& p : sl.procs) {
+        described += p.described;
+        withUser += !p.user.empty();
+        withCommand += !p.command.empty();
+        withServices += !p.services.empty();
+    }
+    printf("%zu processes: %zu described, %zu with a user, %zu with a command line, %zu hosting services\n", sl.procs.size(),
+           described, withUser, withCommand, withServices);
+    for (auto& p : sl.procs) {
+        std::string services = p.services;
+        for (char& ch : services) ch = ch == '\n' ? ';' : ch == '\t' ? '=' : ch;
+        printf("  %6u %-28s parent=%-6u age=%llus user=%s\n         cmd=%.150s\n", p.pid, p.name.c_str(), p.parent,
+               sl.clock > p.started ? sl.clock - p.started : 0, p.user.c_str(), p.command.c_str());
+        if (!services.empty()) printf("         services=%.200s\n", services.c_str());
+    }
+    Sleep(1500);
+    proto::Net net;
+    c.sampleNet(net);
+    static const char* states[4] = {"listen", "open", "opening", "closing"};
+    size_t listen = 0, open = 0, udp = 0;
+    for (auto& k : net.conns) {
+        if (k.udp) udp++;
+        else if (k.state == proto::CS_LISTEN) listen++;
+        else open++;
+    }
+    printf("\nnet: rates=%d  %zu tcp connections, %zu tcp listening, %zu udp ports, %u left out\n", net.rates, open, listen, udp,
+           net.dropped);
+    for (auto& k : net.conns)
+        printf("  %s%s %-7s pid %6u  %s:%u  ->  %s:%u  rx=%.0f tx=%.0f\n", k.udp ? "udp" : "tcp", k.v6 ? "6" : "4",
+               states[k.state & 3], k.pid, addrText(k.local, k.v6 != 0).c_str(), k.localPort, addrText(k.remote, k.v6 != 0).c_str(),
+               k.remotePort, k.rxBps, k.txBps);
     return 0;
 }
 
@@ -324,6 +392,7 @@ int main(int argc, char** argv) {
         else if (a == "--iodump") ioDumpMode = true;
         else if (a == "--purge-standby") return Collector::purgeStandby() ? 0 : 1;
         else if (a == "--healthdump") { SetConsoleOutputCP(CP_UTF8); return healthDump(); }
+        else if (a == "--whodump") { SetConsoleOutputCP(CP_UTF8); return whoDump(); }
         else if (a == "--raidparse" && i + 1 < argc) { SetConsoleOutputCP(CP_UTF8); return raidParse(argv[i + 1]); }
         else if (atoi(a.c_str()) >= 20) g_intervalMs = atoi(a.c_str());
     }

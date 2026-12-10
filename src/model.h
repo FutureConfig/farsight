@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "collector.h"
@@ -106,11 +107,117 @@ struct GpuDesc {
 };
 
 struct ProcRow {
-    uint32_t pid = 0, threads = 0;
-    float cpu = 0, gpu = 0, io = 0, net = 0;
-    uint64_t mem = 0;
+    uint32_t pid = 0, threads = 0, handles = 0;
+    float cpu = 0, gpu = 0, io = 0, net = 0, faults = 0;
+    uint64_t mem = 0, gpuMem = 0;
     std::wstring name, lower;
+    std::wstring hosts;   // for a process that hosts services: the first one's name, "+2" when there are more
 };
+
+// Who a process is. The machine says it once, when it first sees the process.
+struct ProcInfo {
+    uint32_t parent = 0;
+    uint64_t started = 0;   // Unix seconds, by that machine's clock
+    std::wstring user, command;
+    std::vector<std::pair<std::wstring, std::wstring>> services;   // name, display name
+};
+
+// A TCP connection, or a port something is listening on.
+struct ConnRow {
+    proto::Conn c;
+    std::wstring proc, local, remote;   // the owner's name, and both ends as text ("address:port")
+    std::wstring service;               // what the port is usually for ("https"), when it is a well-known one
+};
+
+// What a port number usually means: the remote one for a connection, the
+// local one for a listener. Only the ones an administrator meets every day.
+inline const wchar_t* portName(uint16_t port, bool udp) {
+    switch (port) {
+        case 20: case 21: return L"ftp";
+        case 22: return L"ssh";
+        case 23: return L"telnet";
+        case 25: case 465: case 587: return L"smtp";
+        case 53: return L"dns";
+        case 67: case 68: return L"dhcp";
+        case 80: return L"http";
+        case 88: return L"kerberos";
+        case 110: case 995: return L"pop3";
+        case 123: return L"ntp";
+        case 135: return L"rpc";
+        case 137: case 138: case 139: return L"netbios";
+        case 143: case 993: return L"imap";
+        case 161: case 162: return L"snmp";
+        case 389: case 636: return L"ldap";
+        case 443: return udp ? L"quic" : L"https";
+        case 445: return L"smb";
+        case 500: case 4500: return L"ipsec";
+        case 514: return L"syslog";
+        case 1433: return L"sql server";
+        case 1900: return L"ssdp";
+        case 2049: return L"nfs";
+        case 3306: return L"mysql";
+        case 3389: return L"rdp";
+        case 3702: return L"ws-discovery";
+        case 5353: return L"mdns";
+        case 5355: return L"llmnr";
+        case 5357: case 5358: return L"wsd";
+        case 5432: return L"postgres";
+        case 5985: case 5986: return L"winrm";
+        case 6379: return L"redis";
+        case 8080: case 8443: return L"http alt";
+        case 27017: return L"mongodb";
+        default: return nullptr;
+    }
+}
+
+// An address as people write it. IPv6 gets its longest run of zeros folded to "::".
+inline std::wstring addrText(const uint8_t* a, bool v6) {
+    wchar_t buf[64];
+    if (!v6) {
+        swprintf_s(buf, L"%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+        return buf;
+    }
+    uint16_t w[8];
+    for (int i = 0; i < 8; i++) w[i] = static_cast<uint16_t>((a[2 * i] << 8) | a[2 * i + 1]);
+    // An IPv4 address carried inside IPv6 reads better as IPv4.
+    if (!w[0] && !w[1] && !w[2] && !w[3] && !w[4] && w[5] == 0xFFFF) {
+        swprintf_s(buf, L"%u.%u.%u.%u", a[12], a[13], a[14], a[15]);
+        return buf;
+    }
+    int best = -1, bestLen = 1;
+    for (int i = 0; i < 8;) {
+        int j = i;
+        while (j < 8 && !w[j]) j++;
+        if (j - i > bestLen) { best = i; bestLen = j - i; }
+        i = j > i ? j : i + 1;
+    }
+    std::wstring s;
+    for (int i = 0; i < 8; i++) {
+        if (i == best) {
+            s += L"::";
+            i += bestLen - 1;
+            continue;
+        }
+        if (!s.empty() && s.back() != L':') s += L':';
+        swprintf_s(buf, L"%x", w[i]);
+        s += buf;
+    }
+    return s;
+}
+
+inline bool addrIsAny(const uint8_t* a, bool v6) {
+    for (int i = 0; i < (v6 ? 16 : 4); i++)
+        if (a[i]) return false;
+    return true;
+}
+
+inline std::wstring endText(const uint8_t* a, bool v6, uint16_t port, bool listening) {
+    std::wstring s;
+    if (addrIsAny(a, v6)) s = listening ? (v6 ? L"any (v6)" : L"any") : (v6 ? L"::" : L"0.0.0.0");
+    else s = addrText(a, v6);
+    const bool bracket = v6 && s.find(L':') != std::wstring::npos;
+    return (bracket ? L"[" + s + L"]" : s) + L":" + std::to_wstring(port);
+}
 
 // A file a disk is working on. Rows linger for a few seconds after the last
 // transfer so the list can be read instead of flickering.
@@ -168,6 +275,13 @@ struct Host {
     proto::Fast last;
 
     std::vector<ProcRow> procs;
+    std::unordered_map<uint32_t, ProcInfo> procInfo;   // for the processes in procs that have been described
+    float hardFaults = 0;         // per second, the whole machine
+    uint64_t agentClock = 0;      // Unix seconds on that machine when procs was read
+    std::vector<ConnRow> conns;   // connections and listening ports, in the order the machine lists them
+    bool haveConns = false, connRates = false;
+    uint32_t connDropped = 0;
+    uint64_t connSeq = 0;
     std::vector<VolRow> vols;
     std::vector<FileRow> files;   // busiest first
     uint8_t ioTrace = 2;          // proto::Slow::ioTrace
@@ -315,13 +429,33 @@ struct Host {
 
     void onSlow(const proto::Slow& s) {
         std::vector<ProcRow> rows;
+        std::vector<std::pair<uint32_t, ProcInfo>> told;
         rows.reserve(s.procs.size());
         for (auto& p : s.procs) {
             ProcRow r;
             r.pid = p.pid; r.threads = p.threads; r.cpu = p.cpu; r.gpu = p.gpu; r.io = p.ioBps; r.net = p.netBps; r.mem = p.mem;
+            r.gpuMem = p.gpuMem; r.faults = p.faults; r.handles = p.handles;
             r.name = widen(p.name);
             r.lower = r.name;
             CharLowerBuffW(r.lower.data(), static_cast<DWORD>(r.lower.size()));
+            if (p.described) {
+                ProcInfo info;
+                info.parent = p.parent;
+                info.started = p.started;
+                info.user = widen(p.user);
+                info.command = widen(p.command);
+                for (size_t pos = 0; pos < p.services.size();) {
+                    size_t e = p.services.find('\n', pos);
+                    if (e == std::string::npos) e = p.services.size();
+                    const std::string line = p.services.substr(pos, e - pos);
+                    const size_t tab = line.find('\t');
+                    if (!line.empty())
+                        info.services.emplace_back(widen(line.substr(0, tab)),
+                                                   tab == std::string::npos ? std::wstring() : widen(line.substr(tab + 1)));
+                    pos = e + 1;
+                }
+                told.emplace_back(p.pid, std::move(info));
+            }
             rows.push_back(std::move(r));
         }
         std::vector<VolRow> vr;
@@ -368,6 +502,21 @@ struct Host {
         memFree = s.memFree;
         if (memLists && now - purgeAt.load() < 20.0 && purgeFrom > memStandby)
             purgeFreed = std::max(purgeFreed, purgeFrom - memStandby);
+        for (auto& t : told) procInfo[t.first] = std::move(t.second);
+        // Forget the ones that have exited, and put each service host's label on its row.
+        if (procInfo.size() > rows.size()) {
+            std::unordered_map<uint32_t, bool> alive;
+            for (auto& r : rows) alive[r.pid] = true;
+            std::erase_if(procInfo, [&](const auto& kv) { return !alive.count(kv.first); });
+        }
+        for (auto& r : rows) {
+            auto it = procInfo.find(r.pid);
+            if (it == procInfo.end() || it->second.services.empty()) continue;
+            r.hosts = it->second.services[0].first;
+            if (it->second.services.size() > 1) r.hosts += L"  +" + std::to_wstring(it->second.services.size() - 1);
+        }
+        hardFaults = s.hardFaults;
+        agentClock = s.clock;
         procs = std::move(rows);
         vols = std::move(vr);
         procSeq++;
@@ -375,6 +524,38 @@ struct Host {
         nproc = s.nproc;
         nthreads = s.nthreads;
         nhandles = s.nhandles;
+    }
+
+    void onNet(const proto::Net& s) {
+        std::vector<ConnRow> rows;
+        rows.reserve(s.conns.size());
+        for (const proto::Conn& c : s.conns) {
+            ConnRow r;
+            r.c = c;
+            const bool listening = c.state == proto::CS_LISTEN;
+            r.local = endText(c.local, c.v6 != 0, c.localPort, listening);
+            if (!listening) r.remote = endText(c.remote, c.v6 != 0, c.remotePort, false);
+            // A connection is known by the port it went to; a listener by the port it serves.
+            // (An incoming connection's remote port is a throwaway number: then the local one names it.)
+            const wchar_t* what = portName(listening ? c.localPort : c.remotePort, c.udp != 0);
+            if (!what && !listening) what = portName(c.localPort, c.udp != 0);
+            if (what) r.service = what;
+            rows.push_back(std::move(r));
+        }
+        std::lock_guard<std::mutex> lk(g_mu);
+        std::unordered_map<uint32_t, const std::wstring*> names;
+        for (auto& p : procs) names[p.pid] = &p.name;
+        for (auto& r : rows) {
+            auto it = names.find(r.c.pid);
+            if (it != names.end()) r.proc = *it->second;
+            else if (r.c.pid == 4) r.proc = L"System";
+            else if (r.c.pid == 0) r.proc = L"System Idle";
+        }
+        conns = std::move(rows);
+        haveConns = true;
+        connRates = s.rates != 0;
+        connDropped = s.dropped;
+        connSeq++;
     }
 
     void onHealth(const proto::Health& s) {
@@ -601,6 +782,10 @@ inline SessionEnd runSession(Host* h, std::wstring& err) {
             proto::Health s;
             if (!proto::decode(r, s)) break;
             h->onHealth(s);
+        } else if (hdr.type == proto::F_NET) {
+            proto::Net s;
+            if (!proto::decode(r, s)) break;
+            h->onNet(s);
         }
     }
 
@@ -897,6 +1082,9 @@ inline SessionEnd runSessionWinRm(Host* h, std::wstring& err) {
             } else if (hdr.type == proto::F_HEALTH) {
                 proto::Health s;
                 if (proto::decode(r, s)) h->onHealth(s);
+            } else if (hdr.type == proto::F_NET) {
+                proto::Net s;
+                if (proto::decode(r, s)) h->onNet(s);
             }
         }
         pending.erase(0, start);
@@ -1054,9 +1242,14 @@ inline void localLoop(Host* h) {
     h->slowTh = std::thread([h, &c] {
         proto::Slow s;
         proto::Health hl;
+        proto::Net net;
         for (unsigned tick = 0; !h->quit; tick++) {
             c.sampleSlow(s);
             h->onSlow(s);
+            if (tick % 2 == 0) {
+                c.sampleNet(net);
+                h->onNet(net);
+            }
             if (tick % 5 == 0) {
                 c.sampleHealth(hl);
                 h->onHealth(hl);

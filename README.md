@@ -14,7 +14,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20%7C%20Server-0078D4?logo=windows11&logoColor=white" alt="Windows 10, 11 and Server">
   <img src="https://img.shields.io/badge/C%2B%2B20-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++20, Win32 and Direct2D">
-  <img src="https://img.shields.io/badge/single%20exe-about%201.5%20MB-1FD5FF" alt="Single exe of about 1.5 MB">
+  <img src="https://img.shields.io/badge/single%20exe-about%201.8%20MB-1FD5FF" alt="Single exe of about 1.8 MB">
   <img src="https://img.shields.io/badge/licence-MIT-6DFF45" alt="MIT licence">
 </p>
 
@@ -45,6 +45,14 @@ missing: open it, and every machine is just *there*, moving.
   disk is reading and writing right now, and the process list has separate
   columns for file I/O and network traffic, so "what is hammering the drive?"
   and "what is uploading?" have one-glance answers.
+- **Who it is talking to.** A Connections view lists every open TCP connection
+  and every listening port with the program that owns it, whether a port
+  answers on any address or only on the machine itself, and how much each
+  connection is carrying.
+- **Which process, exactly.** Each `svchost.exe` row names the service inside
+  it. Resting on any process shows its command line, the account it runs as,
+  when it started and what started it. There is a column for the video memory
+  each process holds.
 - **Hardware that is quietly holding the machine back.** A Health view checks
   what never shows up as load: a graphics card or SSD running on half its PCIe
   lanes, Resizable BAR switched off, a 2.5 GbE adapter that settled for 1 Gbps,
@@ -60,7 +68,7 @@ missing: open it, and every machine is just *there*, moving.
   sRGB. On an SDR display it simply looks sharp.
 - **Smooth, and cheap.** Graphs scroll at your monitor's refresh rate from cached
   GPU geometry, for a fraction of a millisecond of CPU per frame.
-- **Small.** One executable of about 1.5 MB. No installer and no runtime.
+- **Small.** One executable of about 1.8 MB. No installer and no runtime.
   [Usage statistics](#usage-statistics) are anonymous, and you can switch them off.
 
 ## See it in ten seconds
@@ -80,6 +88,14 @@ No second PC handy? Demo mode fills the app with four invented machines:
     <td align="center"><sub>64 threads, each with its own graph, and two GPUs side by side</sub></td>
     <td align="center"><sub>The Files view: what the disks are reading and writing</sub></td>
   </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshot-connections.png" alt="A file server with the Connections view open: each open connection with the process that owns it, the remote address and port, the local port and how much it is carrying"></td>
+    <td width="50%"><img src="docs/screenshot-process.png" alt="The process list with the pointer resting on a row: a tooltip gives the process's account, when it started, its command line, thread and handle counts and its connections. Each svchost.exe row names the service inside it, and a VRAM column shows video memory per process."></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>The Connections view: who a machine is talking to, and through which program</sub></td>
+    <td align="center"><sub>Rest on a process to see what it is; every <code>svchost.exe</code> names its service</sub></td>
+  </tr>
 </table>
 
 <p align="center">
@@ -89,7 +105,7 @@ No second PC handy? Demo mode fills the app with four invented machines:
 <p align="center"><sub>The Health view: one drive is about to fail and a restart is waiting; everything else is fine</sub></p>
 
 <p align="center">
-  <img src="docs/screenshot-layout.png" width="720" alt="The same window rearranged: the Files view sits under the machine list, the logical processors are drawn as a heat map, and Processes and Health share the right-hand pane as tabs.">
+  <img src="docs/screenshot-layout.png" width="720" alt="The same window rearranged: the Files view sits under the machine list, the logical processors are drawn as a heat map, and Processes, Connections and Health share the right-hand pane as tabs.">
 </p>
 
 <p align="center"><sub>Rearranged by dragging: Files under the machine list, processors as a heat map</sub></p>
@@ -153,7 +169,7 @@ it are in **[docs/SETUP.md](docs/SETUP.md)**.
 | See how a machine is connected | the **SSH** or **WinRM** tag on its card |
 | Move a pane | drag it by its heading. Drop it on the edge of another pane to sit beside it, on the middle to swap places, or on the edge of the window for a full row or column. Esc cancels |
 | Resize panes | drag the gap between them |
-| Show two lists at once | drag the **FILES** or **HEALTH** title out of the list pane, for example to the bottom of the machine list; drag it back onto a list to make it a tab again |
+| Show two lists at once | drag the **FILES**, **CONNECTIONS** or **HEALTH** title out of the list pane, for example to the bottom of the machine list; drag it back onto a list to make it a tab again |
 | Hide a pane, or bring one back | right-click any pane, or **Settings** |
 | Go back to the original arrangement | **Settings**, then **Reset layout** |
 | Change the time window or sample rate | controls at the top right (30 s to 5 min, 2 to 20 Hz) |
@@ -161,8 +177,15 @@ it are in **[docs/SETUP.md](docs/SETUP.md)**.
 | Inspect a moment | hover any graph, or any processor's tile |
 | See the processors as a heat map | right-click **LOGICAL PROCESSORS**, or **Settings** |
 | Sort processes | click a column header; wheel to scroll |
+| See what a process is | rest the pointer on its row: command line, account, when it started and what started it, the services it hosts, its connections. A `svchost.exe` row names its service beside it |
+| See which process holds the video memory | sort by the **VRAM** column. In a narrow pane the least useful columns give way, and their figures move to the row's tooltip |
 | See which files the disks are busy with | click **FILES** beside **PROCESSES**; hover a row for the full path |
+| Sort the files | click a column header; a third click goes back to the busiest lately first |
 | See who is using the network | sort by the **Net** column |
+| See what a machine is connected to | click **CONNECTIONS**: each open connection with its process, busiest first. Hover a row for both ends and the process; right-click to end the process |
+| See what a machine answers on | **CONNECTIONS**, then **Listening**: each port with its process, and whether it answers on any address or only on the machine itself |
+| See whether a disk is keeping up | the response time in the corner of the disk graph: how long a transfer takes on the busiest disk |
+| See whether a machine is short of memory | the hard faults figure in the corner of the memory graph: memory being read back from disk |
 | End a process | right-click its row; the app asks first |
 | See what memory is doing | on the graph, the blue band above the in-use line is the standby cache; the bar under it splits memory into in use, modified, standby and free (hover it for what each means) |
 | Empty the standby cache | **Clear standby** under the memory graph; the app asks first |
@@ -173,8 +196,11 @@ it are in **[docs/SETUP.md](docs/SETUP.md)**.
 | See frame time | F3, or **Settings** |
 | Choose what Farsight reports about its own use | **Settings**, then **Usage statistics** |
 
-The Files view, the Net column, Clear standby, drive health and the name of the
-program behind resent packets need an administrator's view of the machine.
+The Files view, the Net column, the traffic figure for each connection, Clear
+standby, drive health and the name of the program behind resent packets need
+an administrator's view of the machine. So do the command line and account of
+processes that belong to Windows or to another user. The connections and
+listening ports themselves do not.
 Remote machines set up the usual way already have it. For this PC, Farsight
 offers **Restart as administrator**; without it everything else works as before.
 
@@ -248,9 +274,13 @@ as `ssh:name` or `winrm:name`.
 | CPU per logical processor | idle cycle counters (`QueryIdleProcessorCycleTimeEx`) against the TSC | exact at any sample rate; the kernel's tick-based times are too coarse below about 250 ms and are only used for the kernel share and as a fallback |
 | Memory | `GetPerformanceInfo`; the memory lists from `NtQuerySystemInformation`, once a second | in use, commit, and how the rest divides into modified, standby and free |
 | GPU load, VRAM, temperature | `D3DKMTQueryStatistics`, `D3DKMTQueryAdapterInfo` | the same kernel statistics Task Manager reads. Each kind of work is the busiest engine of that kind; the headline figure is the busiest engine overall. Engine queries call into the display driver (0.1 to 0.8 ms each), so busy engines are read every sample and idle ones about once a second |
-| Disk | `IOCTL_DISK_PERFORMANCE` per physical drive | read and write rate, active time |
+| Disk | `IOCTL_DISK_PERFORMANCE` per physical drive | read and write rate, active time, and response time: the time spent on transfers divided by how many there were, over the last second or so |
 | Network | `GetIfEntry2` over physical adapters | |
-| Processes | `NtQuerySystemInformation`, once a second | CPU, private working set, GPU, and I/O: the bytes a process reads and writes through file and pipe handles |
+| Processes | `NtQuerySystemInformation`, once a second | CPU, private working set, GPU, and I/O: the bytes a process reads and writes through file and pipe handles. Hard faults per process, and added up for the machine |
+| Video memory per process | `D3DKMTQueryStatistics`, per process and memory segment | dedicated memory the process has committed, over every adapter |
+| Who a process is | its token, `NtQueryInformationProcess` (command line), the service control manager | read once when a process is first seen. Windows withholds the account and command line of protected processes, and of other users' processes from a standard user |
+| Connections and listening ports | `GetExtendedTcpTable`, `GetExtendedUdpTable`, every two seconds | needs no special rights. A UDP row is a port a program has bound. Windows lists the two ends of a connection, not which of them opened it |
+| Traffic per connection | kernel event trace (the addresses and ports on each TCP and UDP send and receive) | needs an administrator token. UDP traffic is totalled per program and port |
 | Network per process | kernel event trace (TCP and UDP send and receive) | needs an administrator token; bytes sent plus received, loopback included |
 | Files | kernel event trace (disk transfers, with file names) | needs an administrator token. These are transfers that reached a physical disk, credited to the process whose thread issued them. Windows writes cached data out later from the System process, and reads ahead from it, so System appears here for work done on other programs' behalf, exactly as in Resource Monitor; the file name tells you whose it is. Reads served from the cache never reach a disk and are not listed |
 
@@ -274,6 +304,8 @@ Network rows are refreshed every five seconds, the rest once a minute.
 | CPU speed limit | `CallNtPowerInformation` | Windows is holding the processor below its rated frequency (power plan, thermal limit or firmware) |
 | Hardware errors | WHEA records in the System event log since boot | any are logged; red if one could not be corrected |
 | Settings | registry and power API | a restart is pending, or a power-saving plan is active. Memory integrity and GPU scheduling are shown for reference |
+| Devices | every present device's status in Device Manager's database (`CM_Get_DevNode_Status`) | a device has a problem code: it cannot start, its driver is missing or blocked, and so on. A device switched off on purpose is not counted |
+| Driver versions and BIOS | the driver version, date and provider of each graphics card, network adapter and storage controller; the firmware's BIOS record | never: shown for reference. NVIDIA's version is also given in NVIDIA's own numbering |
 
 ### Rendering
 
@@ -296,6 +328,12 @@ A tool that copies a program to other computers should be plain about it.
   during a session, reads performance counters, and does two things only when
   you ask: end a process, and empty the standby cache. It opens no ports and
   survives no reboot. Older copies are removed when a newer build is deployed.
+- **For the process list and the Connections view** the agent reads each
+  process's command line and account, the list of running services, and
+  Windows' tables of connections and bound ports. A command line can hold
+  whatever was typed on it, passwords included. All of it goes to your viewer
+  over the session you opened and nowhere else; none of it is in the usage
+  statistics.
 - **For the Health view** the agent also reads, and only reads: device
   properties from Device Manager's database, each drive's health log and
   temperature, the firmware's memory module table, and hardware error records
@@ -308,8 +346,9 @@ A tool that copies a program to other computers should be plain about it.
   and nothing else on any machine is ever started.
 - **While it runs as an administrator**, the agent also starts a Windows event
   trace session named `Farsight-IO-<pid>` (disk transfers, file names, TCP/UDP
-  byte counts, thread start and exit). That is where the Files view and the Net
-  column come from. Nothing is written to disk and no file contents or packet
+  byte counts with the addresses and ports at each end, thread start and exit).
+  That is where the Files view, the Net column and each connection's traffic
+  come from. Nothing is written to disk and no file contents or packet
   contents are read. The session is stopped when the agent exits. If the agent
   is killed instead, the session stays until the next Farsight session on that
   PC (which stops leftovers) or a reboot; `logman stop Farsight-IO-<pid> -ets`
@@ -357,7 +396,7 @@ along the bottom of the window. Saying yes adds:
 | Event | What it says |
 | --- | --- |
 | `app_started` (more fields) | this PC's processor count, memory, screen size, monitor count and display scaling; the kind of folder the exe runs from (Downloads, Desktop, Program Files, not the path); whether Farsight is elevated; how many machines are in the list and how many are pinned to SSH or WinRM; sample rate, time window, HDR on or off and its level, graphs or heat map, chip level, how many panes are hidden and whether the layout was changed |
-| `feature_used` | the first use in a session of: the Files view, the Health view, the heat map, moving, resizing or hiding a pane, resetting the layout, Settings, End process, Clear standby, adding or removing a machine, copying a setup command, Restart as administrator, an SSH session, a WinRM session |
+| `feature_used` | the first use in a session of: the Files view, the Health view, the Connections view, the heat map, moving, resizing or hiding a pane, resetting the layout, Settings, End process, Clear standby, adding or removing a machine, copying a setup command, Restart as administrator, an SSH session, a WinRM session |
 | `daily_summary` | once a day: hours running, machines in the list, how many are connected, and over which transport |
 | `session_ended` | how long Farsight ran and how many machines were in the list |
 | `telemetry_enabled`, `app_upgraded` | that detailed usage was switched on, and a change of version |
@@ -396,8 +435,19 @@ Farsight is young. What has been exercised on real hardware:
 - Moving, resizing, tabbing and hiding panes, the heat map and the settings
   panel, against invented machines and with three real ones connected.
 - The PCIe link of each member of an AMD NVMe RAID array, on one machine.
+- On one PC, as a standard user: the connections and listening ports, the
+  service names, command lines, accounts and start times, video memory per
+  process, disk response time, hard faults, and the driver, BIOS and device
+  rows of the Health view.
 
 What has not, yet:
+
+- **Traffic per connection.** The addresses and ports are read from the same
+  trace events as the per-process totals, at the offsets Microsoft documents,
+  but no elevated run has been looked at yet. If a busy connection shows no
+  rate while the Net column shows its process working, that is the bug.
+- **The new readings over SSH and WinRM**, and a device with a problem code:
+  those have only been drawn from invented machines.
 
 - **Most of the Health view's warnings.** Those three machines are healthy. A
   2.5 GbE adapter linked at 1 Gbps and an idle card at reduced link speed were
@@ -464,6 +514,8 @@ Handy when something misbehaves:
   disk and network trace.
 - `farsight-agent.exe --healthdump` prints the Health view's checks as text
   (as administrator for drive health and RAID state).
+- `farsight-agent.exe --whodump` prints who each process is (account, command
+  line, services) and the connection table.
 - `farsight-agent.exe --raidparse <file>` prints what the Health view makes of
   a saved RAIDXpert2 report.
 - `FARSIGHT_LOG=<file>` records every ssh, scp and WinRM attempt and how it ended.
