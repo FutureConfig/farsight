@@ -299,6 +299,17 @@ const DEVPROPKEY kBusReportedName = {{0x540b947e, 0x8b40, 0x45bc, {0xa8, 0xa2, 0
 const DEVPROPKEY kLocationInfo = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 15};
 const DEVPROPKEY kBusNumber = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 23};
 const DEVPROPKEY kAddress = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 30};
+// The physical thing a device is part of. Both halves of a USB 3 hub report the same one, which is how
+// Windows pairs them; everything built into the computer shares the computer's own.
+const DEVPROPKEY kContainerId = {{0x8c7ed206, 0x3f8a, 0x4827, {0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c}}, 2};
+const GUID kThisComputer = {0x00000000, 0x0000, 0x0000, {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}};
+
+bool propGuid(DEVINST inst, const DEVPROPKEY& key, GUID& out) {
+    DEVPROPTYPE type = 0;
+    ULONG size = sizeof(out);
+    return CM_Get_DevNode_PropertyW(inst, &key, &type, reinterpret_cast<PBYTE>(&out), &size, 0) == CR_SUCCESS &&
+           type == DEVPROP_TYPE_GUID;
+}
 
 enum UsbSpeed : uint8_t { US_LOW, US_FULL, US_HIGH, US_SUPER, US_SUPERPLUS };
 
@@ -317,6 +328,8 @@ struct UsbPort {
     std::wstring companionHub;                         // the other half of the same connector
     int companionPort = 0;
     std::wstring childHub;                             // for a hub: its key
+    GUID container{};                                  // the physical thing it is part of, unless that is the computer
+    bool hasContainer = false;
     DEVINST inst = 0;
     std::string name;
     uint16_t vid = 0, pid = 0;
@@ -529,6 +542,11 @@ UsbScan scanUsb(std::unordered_map<std::wstring, UsbAsk>& asked) {
                 if (k != known.end()) {
                     p.inst = k->second.inst;
                     p.name = k->second.name;
+                    GUID g{};
+                    if (propGuid(p.inst, kContainerId, g) && !IsEqualGUID(g, GUID{}) && !IsEqualGUID(g, kThisComputer)) {
+                        p.container = g;
+                        p.hasContainer = true;
+                    }
                 }
                 if (p.name.empty()) p.name = fmt("USB device %04x:%04x", p.vid, p.pid);
                 if (p.status == DeviceConnected && !driverKey.empty()) {
@@ -585,13 +603,26 @@ UsbScan scanUsb(std::unordered_map<std::wstring, UsbAsk>& asked) {
     // Links running below what the device can do. Each is told once, where it starts: a dock
     // held to USB 2 is the finding, not every hub and device inside it.
     auto upOf = [&](const UsbPort& p) { return s.hubs[p.hub].upPort >= 0 ? &s.ports[s.hubs[p.hub].upPort] : nullptr; };
+    auto rootOf = [&](const UsbPort& p) {   // the controller's root hub it hangs from
+        int h = p.hub;
+        for (int guard = 0; guard < 8 && s.hubs[h].upPort >= 0; guard++) h = s.ports[s.hubs[h].upPort].hub;
+        return h;
+    };
     auto held = [&](const UsbPort& p) {
         if (p.status != DeviceConnected) return false;
         if (p.canSuperPlus && p.speed == US_SUPER) return true;
         if (!p.canSuper || p.speed > US_HIGH) return false;
         // The USB 2 half of a USB 3 hub, with its USB 3 half on the connector's other port, is how a hub is built.
         const UsbPort* other = p.companionHub.empty() ? nullptr : s.at(p.companionHub, p.companionPort);
-        return !(other && other->status == DeviceConnected && other->speed >= US_SUPER);
+        if (other && other->status == DeviceConnected && other->speed >= US_SUPER) return false;
+        // Inside a dock its USB 2 and USB 3 hubs can be separate chips that number their ports differently, so the
+        // other half sits on another port. Both halves report the same container, and hang from the same controller.
+        if (p.isHub && p.hasContainer)
+            for (const UsbPort& q : s.ports)
+                if (q.isHub && q.status == DeviceConnected && q.speed >= US_SUPER && q.hasContainer &&
+                    IsEqualGUID(q.container, p.container) && rootOf(q) == rootOf(p))
+                    return false;
+        return true;
     };
     for (UsbPort& p : s.ports) {
         if (!held(p)) continue;

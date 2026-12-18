@@ -474,6 +474,10 @@ Farsight is young. What has been exercised on real hardware:
   drives showed their link speeds under Storage; the hover listed every device
   by controller and hub, the two halves of a USB 3 hub were recognised as one
   and left alone, and the dock's inner hubs were not reported again.
+- On the same PC, with the dock moved to a port where its USB 3 link came up
+  at 10 Gbps: no flag. That dock's USB 2 and USB 3 hubs are separate chips
+  that number their ports differently, so the two halves of each hub inside it
+  were paired the way Windows pairs them, by the device container they share.
 - On the same PC, as an administrator: USB traffic. While a USB drive was read
   at 17.9 MB/s, the trace counted every byte read plus the drive's 13-byte
   status reply to each request, and nothing else; the drive's line and the
