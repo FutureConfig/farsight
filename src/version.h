@@ -7,9 +7,9 @@
 #define FARSIGHT_VERSION_H
 
 #define FARSIGHT_VERSION_MAJOR 0
-#define FARSIGHT_VERSION_MINOR 4
+#define FARSIGHT_VERSION_MINOR 5
 #define FARSIGHT_VERSION_PATCH 0
-#define FARSIGHT_VERSION "0.4.0"
-#define FARSIGHT_VERSION_FULL "0.4.0.0"   // the version resource's four-part form
+#define FARSIGHT_VERSION "0.5.0"
+#define FARSIGHT_VERSION_FULL "0.5.0.0"   // the version resource's four-part form
 
 #endif
