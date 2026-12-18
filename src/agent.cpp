@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -74,9 +75,15 @@ static int ioDump() {
         seen = w.seq;
         IoTrace::Counters c = t.counters();
         printf("\n[%llu] events=%llu disk=%llu names=%llu net=%llu thread=%llu unnamedDisk=%llu unknownThread=%llu lost=%llu "
-               "nameMap=%zu threadMap=%zu tdh=%d\n",
+               "nameMap=%zu threadMap=%zu tdh=%d usb=%llu usbUnplaced=%llu usbUnread=%llu usbEnable=%d\n",
                w.seq, c.events, c.disk, c.names, c.net, c.threads, c.unnamedDisk, c.unknownThread, c.lost, c.nameMap,
-               c.threadMap, c.tdh ? 1 : 0);
+               c.threadMap, c.tdh ? 1 : 0, c.usb, c.usbUnplaced, c.usbUnread, static_cast<int>(c.usbEnable));
+        std::unordered_map<std::string, IoUsb> usb;
+        if (t.usbTotals(usb)) {
+            std::map<std::string, IoUsb> sorted(usb.begin(), usb.end());
+            for (auto& u : sorted)
+                if (u.second.in + u.second.out) printf("  usb %-22s in=%llu out=%llu\n", u.first.c_str(), u.second.in, u.second.out);
+        }
         for (auto& p : w.procs)
             if (p.second.netSent + p.second.netReceived >= 4096 || p.second.retransmits)
                 printf("  pid %6u sent=%8llu received=%8llu retransmits=%u\n", p.first, p.second.netSent, p.second.netReceived,
@@ -222,15 +229,20 @@ static void healthThread(Collector* c) {
 }
 
 static int healthDump() {
-    static const char* groups[proto::HG_COUNT] = {"system", "cpu", "memory", "gpu", "storage", "network"};
+    static const char* groups[proto::HG_COUNT] = {"system", "cpu", "memory", "gpu", "storage", "network", "usb"};
     static const char* levels[4] = {"fine", "NOTE", "WARN", "BAD "};
     Collector c;
     proto::Health h;
     proto::Slow sl;
     c.sampleHealth(h);
-    for (int i = 0; i < 6; i++) {   // rates need two looks a few seconds apart
-        Sleep(1000);
-        c.sampleSlow(sl);
+    // Rates need two looks a few seconds apart; USB traffic, a third, as the trace
+    // starts listing devices only once it is running.
+    for (int look = 0; look < 2; look++) {
+        for (int i = 0; i < 6; i++) {
+            Sleep(1000);
+            c.sampleSlow(sl);
+        }
+        if (look == 0) c.sampleHealth(h);
     }
     LARGE_INTEGER f, a, b;
     QueryPerformanceFrequency(&f);
@@ -243,6 +255,12 @@ static int healthDump() {
                i.index == proto::HEALTH_ALL ? "" : std::to_string(i.index).c_str(), levels[i.level & 3], i.label.c_str(),
                i.value.c_str(), i.headline ? "   [headline]" : "");
         if (!i.note.empty()) printf("                 > %s\n", i.note.c_str());
+        for (size_t a = 0; a < i.detail.size();) {   // what the line shows on hover
+            size_t b = i.detail.find('\n', a);
+            if (b == std::string::npos) b = i.detail.size();
+            printf("                 | %s\n", i.detail.substr(a, b - a).c_str());
+            a = b + 1;
+        }
     }
     return 0;
 }

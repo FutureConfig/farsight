@@ -824,7 +824,7 @@ static bool graphProbe(const Host& h, const R& r, double window, double tRight, 
     return x >= r.x - 1 && x <= r.r() + 1;
 }
 
-struct TipLine { uint32_t color; std::wstring s; };
+struct TipLine { uint32_t color; std::wstring s; float indent = 0; };
 static void tooltip(const R& bounds, float x, const std::vector<TipLine>& lines) {
     if (g_pass != 1) return;
     Dyn dyn;
@@ -852,7 +852,7 @@ static std::vector<FloatTip> g_tips;
 static void floatTip(float x, float y, const std::vector<TipLine>& lines, bool above) {
     if (g_pass != 1 || lines.empty()) return;
     float w = 0;
-    for (auto& l : lines) w = std::max(w, textW(F_SMALL, l.s));
+    for (auto& l : lines) w = std::max(w, l.indent + textW(F_SMALL, l.s));
     w += 16;
     const float h = 8 + 16.f * lines.size();
     R box{std::clamp(x - w * 0.5f, 8.f, std::max(8.f, G.W - 8 - w)), above ? y - h : y, w, h};
@@ -866,7 +866,7 @@ static void drawTips() {
         rstroke(t.box, 6, col(pal::border));
         float y = t.box.y + 4;
         for (auto& l : t.lines) {
-            text(t.box.x + 8, y, F_SMALL,
+            text(t.box.x + 8 + l.indent, y, F_SMALL,
                  l.color == pal::text ? col(pal::text) : (l.color == pal::dim || l.color == pal::faint) ? col(pal::dim) : acc(l.color, 1.f, 0.15f), l.s);
             y += 16;
         }
@@ -2713,7 +2713,7 @@ static void healthView(Host& h, const R& r, float hy, float dt) {
         return;
     }
     // Laid out once per update into lines of equal height, so it scrolls like the other views.
-    struct Line { int kind; int level; std::wstring a, b; };   // 0 heading, 1 check, 2 more of its value, 3 explanation, 4 gap
+    struct Line { int kind; int level; std::wstring a, b, tip; };   // 0 heading, 1 check, 2 more of its value, 3 explanation, 4 gap
     static std::vector<Line> lines;
     static uint64_t builtSeq = 0;
     static int builtHost = -1;
@@ -2723,7 +2723,7 @@ static void healthView(Host& h, const R& r, float hy, float dt) {
     if (builtSeq != h.healthSeq || builtHost != h.id || builtW != r.w) {
         builtSeq = h.healthSeq; builtHost = h.id; builtW = r.w;
         lines.clear();
-        static const wchar_t* titles[proto::HG_COUNT] = {L"SYSTEM", L"PROCESSOR", L"MEMORY", L"GPU", L"STORAGE", L"NETWORK"};
+        static const wchar_t* titles[proto::HG_COUNT] = {L"SYSTEM", L"PROCESSOR", L"MEMORY", L"GPU", L"STORAGE", L"NETWORK", L"USB"};
         int group = -1, index = -1;
         for (auto& it : h.health) {
             const bool perCard = it.group == proto::HG_GPU && h.gpus.size() > 1;
@@ -2736,17 +2736,44 @@ static void healthView(Host& h, const R& r, float hy, float dt) {
                 group = it.group;
                 index = it.index;
             }
+            // Every line of a check carries what it shows on hover.
+            const std::wstring& tip = it.detail;
             std::vector<std::wstring> value = wrapText(F_BODY, it.value, valueW);
-            lines.push_back({1, it.level, it.label, value.empty() ? std::wstring() : value[0]});
-            for (size_t k = 1; k < value.size(); k++) lines.push_back({2, it.level, {}, value[k]});
-            for (auto& n : wrapText(F_SMALL, it.note, valueW)) lines.push_back({3, it.level, {}, n});
+            lines.push_back({1, it.level, it.label, value.empty() ? std::wstring() : value[0], tip});
+            for (size_t k = 1; k < value.size(); k++) lines.push_back({2, it.level, {}, value[k], tip});
+            for (auto& n : wrapText(F_SMALL, it.note, valueW)) lines.push_back({3, it.level, {}, n, tip});
         }
     }
 
     const float rowH = 22;
     R body{r.x + 6, hy + 4, r.w - 12, r.b() - (hy + 4) - 8};
     size_t first = tableScroll(P_HEALTH, body, lines.size(), rowH, dt);
-    if (g_pass == 1) return;   // all of it sits in the static layer
+    if (g_pass == 1) {
+        // The facts behind a line (every USB device, say) while the mouse is over it. '#' heads a group, '!' is not fine.
+        const float at = in.my - body.y + g_scroll[P_HEALTH];
+        const size_t k = hover(body) && at >= 0 ? static_cast<size_t>(at / rowH) : lines.size();
+        if (k < lines.size() && !lines[k].tip.empty()) {
+            std::vector<TipLine> tip;
+            const std::wstring& d = lines[k].tip;
+            for (size_t a = 0; a < d.size();) {
+                size_t b = d.find(L'\n', a);
+                if (b == std::wstring::npos) b = d.size();
+                std::wstring s = d.substr(a, b - a);
+                uint32_t c = pal::text;
+                if (!s.empty() && (s[0] == L'#' || s[0] == L'!')) {
+                    c = s[0] == L'#' ? pal::dim : pal::warn;
+                    s.erase(0, 1);
+                }
+                const size_t lead = std::min(s.find_first_not_of(L' '), s.size());
+                if (lead < s.size()) tip.push_back({c, s.substr(lead), 7.f * lead});
+                a = b + 1;
+            }
+            const float y = body.y + k * rowH - g_scroll[P_HEALTH];
+            const bool below = y + rowH + 2 + 8 + 16.f * tip.size() < G.H - 8;
+            floatTip(in.mx, below ? y + rowH + 2 : y - 2, tip, !below);
+        }
+        return;   // the rest sits in the static layer
+    }
 
     clipPush(body);
     for (size_t k = first; k < lines.size(); k++) {
@@ -2762,7 +2789,9 @@ static void healthView(Host& h, const R& r, float hy, float dt) {
             if (l.level) rfill({x0 + 1, y + 7, 8, 8}, 4, acc(c, 1.f, 0.3f));
             else rfill({x0 + 2.5f, y + 8.5f, 5, 5}, 2.5f, acc(c, 0.55f));
             text(x0 + 18, y + 2, F_BODY, col(pal::dim), fit(F_BODY, l.a, labelW - 8));
-            text(valueX, y + 2, F_BODY, l.level ? acc(c, 1.f, 0.15f) : col(pal::text, 0.92f), l.b);
+            const float tw = text(valueX, y + 2, F_BODY, l.level ? acc(c, 1.f, 0.15f) : col(pal::text, 0.92f), l.b);
+            if (!l.tip.empty())   // dotted underline: there is more on hover
+                for (float dx = 0; dx < tw; dx += 3) fill({valueX + dx, y + 19, 1, 1}, col(pal::faint));
         } else if (l.kind == 2) {
             text(valueX, y + 2, F_BODY, l.level ? acc(healthColor(l.level), 1.f, 0.15f) : col(pal::text, 0.92f), l.b);
         } else if (l.kind == 3) {
@@ -2776,12 +2805,12 @@ static void healthView(Host& h, const R& r, float hy, float dt) {
 // An amber chip in a panel's graph corner while something about that part of
 // the machine is not fine. Clicking it opens the health view. Returns the
 // space it took, so a legend can flow around it.
-static R healthChip(Host& h, const R& g, int group, int index = -1, float maxFrac = 0.9f, float dy = 0) {
+static R healthChip(Host& h, const R& g, int group, int index = -1, float maxFrac = 0.9f, float dy = 0, int also = -1) {
     const Host::HealthRow* worst = nullptr;
     int n = 0;
     const int least = g_chipLevel == 2 ? proto::HL_NOTE : g_chipLevel == 1 ? proto::HL_WARN : 99;
     for (auto& row : h.health) {
-        if (row.group != group || row.level < least || (index >= 0 && row.index != index)) continue;
+        if ((row.group != group && row.group != also) || row.level < least || (index >= 0 && row.index != index)) continue;
         if (!worst || row.level > worst->level) worst = &row;
         n++;
     }
@@ -3377,8 +3406,8 @@ static void cpuPane(const PaneCtx& c, const R& r) {
         c.color = pal::cpu;
         drawSeries(gkey(h, 1), h, h.cpu, g, 100, window, tR, c);
         drawSeries(gkey(h, 2), h, h.cpuKernel, g, 100, window, tR, k);
-        {   // whole-machine findings (hardware errors, a pending restart) share this panel with the processor's own
-            R sys = healthChip(h, g, proto::HG_SYSTEM);
+        {   // whole-machine findings (hardware errors, a pending restart, USB) share this panel with the processor's own
+            R sys = healthChip(h, g, proto::HG_SYSTEM, -1, 0.9f, 0, proto::HG_USB);
             healthChip(h, g, proto::HG_CPU, -1, 0.9f, sys.w > 0 ? 22.f : 0.f);
         }
         uint64_t idx; float x;

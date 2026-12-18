@@ -56,9 +56,10 @@ missing: open it, and every machine is just *there*, moving.
 - **Hardware that is quietly holding the machine back.** A Health view checks
   what never shows up as load: a graphics card or SSD running on half its PCIe
   lanes, Resizable BAR switched off, a 2.5 GbE adapter that settled for 1 Gbps,
-  memory below its rated speed, drive wear and SMART warnings, hardware error
-  records, packets being resent and by which program. It says nothing until
-  something is wrong; then the panel concerned gets an amber chip.
+  a USB 3 dock stuck at USB 2 speed, memory below its rated speed, drive wear
+  and SMART warnings, hardware error records, packets being resent and by which
+  program. It says nothing until something is wrong; then the panel concerned
+  gets an amber chip.
 - **Arranged your way.** Every pane can be dragged somewhere else by its
   heading, resized by the gap beside it, hidden, or stacked with another as
   tabs. Put the Files view under the machine list and keep Processes and Health
@@ -193,12 +194,14 @@ it are in **[docs/SETUP.md](docs/SETUP.md)**.
 | Find out why a panel has an amber or red chip | click the chip |
 | Quieten the chips | **Settings**: warnings only, or off |
 | See the network link speed | it is beside the **NETWORK** title |
+| See every USB device, its link speed, the power it asks for and the bus time it holds | in the Health view, rest on **Connected** under **USB** |
+| See what each USB device is moving, and how busy each link is | the same list, and **Traffic** under **USB**: rest on it for each of the computer's ports in use |
 | See frame time | F3, or **Settings** |
 | Choose what Farsight reports about its own use | **Settings**, then **Usage statistics** |
 
-The Files view, the Net column, the traffic figure for each connection, Clear
-standby, drive health and the name of the program behind resent packets need
-an administrator's view of the machine. So do the command line and account of
+The Files view, the Net column, the traffic figure for each connection, USB
+traffic, Clear standby, drive health and the name of the program behind resent
+packets need an administrator's view of the machine. So do the command line and account of
 processes that belong to Windows or to another user. The connections and
 listening ports themselves do not.
 Remote machines set up the usual way already have it. For this PC, Farsight
@@ -283,6 +286,7 @@ as `ssh:name` or `winrm:name`.
 | Traffic per connection | kernel event trace (the addresses and ports on each TCP and UDP send and receive) | needs an administrator token. UDP traffic is totalled per program and port |
 | Network per process | kernel event trace (TCP and UDP send and receive) | needs an administrator token; bytes sent plus received, loopback included |
 | Files | kernel event trace (disk transfers, with file names) | needs an administrator token. These are transfers that reached a physical disk, credited to the process whose thread issued them. Windows writes cached data out later from the System process, and reads ahead from it, so System appears here for work done on other programs' behalf, exactly as in Resource Monitor; the file name tells you whose it is. Reads served from the cache never reach a disk and are not listed |
+| USB traffic | the same session, with the USB host controller extension's provider (`Microsoft-Windows-USB-UCX`): the device and size of each finished bulk, interrupt and isochronous transfer | needs an administrator token. Bytes each device moved, each way, over the last few seconds; a hub's figure is everything below it. Control transfers (setup and status requests) are left out. USB 3 controllers only, which every PC since about 2012 has |
 
 A full sample costs the watched machine about 2 ms, so even 20 Hz is a few
 percent of one core. Beyond that the GPU driver queries are the limit, not
@@ -305,7 +309,26 @@ Network rows are refreshed every five seconds, the rest once a minute.
 | Hardware errors | WHEA records in the System event log since boot | any are logged; red if one could not be corrected |
 | Settings | registry and power API | a restart is pending, or a power-saving plan is active. Memory integrity and GPU scheduling are shown for reference |
 | Devices | every present device's status in Device Manager's database (`CM_Get_DevNode_Status`) | a device has a problem code: it cannot start, its driver is missing or blocked, and so on. A device switched off on purpose is not counted |
+| USB | each hub driver's record of its ports (`IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX` and its V2 form, the port connector properties); each device's configuration descriptor, read once | a device that can do USB 3 linked at USB 2 speed, with the likely cause; for a dock or hub, everything on it is said to be limited to that speed. A 10 Gbps device held to 5 Gbps is noted. A port switched off for drawing too much current is red. Not enough power, not enough bandwidth, a device that would not start and hubs nested too deep are amber, and so is a hub whose devices' streams hold most of its link. A USB drive's link speed also appears beside it under Storage. With an administrator token, a link held back also says what it carried over the last minute, so you can tell whether the limit is costing anything; traffic itself never raises a flag |
 | Driver versions and BIOS | the driver version, date and provider of each graphics card, network adapter and storage controller; the firmware's BIOS record | never: shown for reference. NVIDIA's version is also given in NVIDIA's own numbering |
+
+Resting on **Connected** under USB lists every device by controller and hub,
+with its link speed, the most current it says it will draw and the bus time
+its audio, video and input streams hold. Windows XP showed much the same on
+Device Manager's hub **Power** and controller **Advanced** tabs. Those pages
+belonged to the USB 2 driver stack; USB 3 controllers have used a new one since
+Windows 8, which never registered them, and the old requests behind them now
+return placeholder figures. Neither figure is a measurement, then or now: no
+PC USB port can measure the current a device draws, so Windows only learns of
+power when a port cuts a device off. USB-C ports can agree 1.5 or 3 A with a
+device without Windows being told.
+
+Traffic is different: the USB 3 driver stack logs the size of every transfer
+it finishes to an event trace. Run as an administrator, Farsight counts those
+bytes per device and shows them in the same list, each with how busy its link
+is: the share of what a link carries in practice, about 40 MB/s at 480 Mbps
+(both ways together), 450 MB/s at 5 Gbps and 1 GB/s at 10 Gbps (each way). The
+**Traffic** line gives the total and names the busiest link.
 
 ### Rendering
 
@@ -336,9 +359,11 @@ A tool that copies a program to other computers should be plain about it.
   statistics.
 - **For the Health view** the agent also reads, and only reads: device
   properties from Device Manager's database, each drive's health log and
-  temperature, the firmware's memory module table, and hardware error records
-  in the System event log. It changes no setting and does not wake a sleeping
-  drive.
+  temperature, the firmware's memory module table, hardware error records
+  in the System event log, and each USB hub's record of its ports. It changes
+  no setting and does not wake a sleeping drive. One request reaches USB
+  devices themselves, for the power each asks for; it can wake a device that is
+  asleep, so it is made once per device in a session and remembered.
 - **On a machine with an AMD RAID device in use and RAIDXpert2 installed**,
   an agent running as an administrator runs RAIDXpert2's command-line tool
   (`rcadm.exe -M -qa`, a query) from its folder under Program Files every two
@@ -346,10 +371,11 @@ A tool that copies a program to other computers should be plain about it.
   and nothing else on any machine is ever started.
 - **While it runs as an administrator**, the agent also starts a Windows event
   trace session named `Farsight-IO-<pid>` (disk transfers, file names, TCP/UDP
-  byte counts with the addresses and ports at each end, thread start and exit).
-  That is where the Files view, the Net column and each connection's traffic
-  come from. Nothing is written to disk and no file contents or packet
-  contents are read. The session is stopped when the agent exits. If the agent
+  byte counts with the addresses and ports at each end, thread start and exit,
+  and the size of each USB transfer with the device it was for). That is where
+  the Files view, the Net column, each connection's traffic and USB traffic
+  come from. Nothing is written to disk and no file, packet or USB data is
+  read. The session is stopped when the agent exits. If the agent
   is killed instead, the session stays until the next Farsight session on that
   PC (which stops leftovers) or a reboot; `logman stop Farsight-IO-<pid> -ets`
   ends it by hand.
@@ -443,6 +469,16 @@ Farsight is young. What has been exercised on real hardware:
   connection's figure landed on the right row and matched its process's Net
   figure, and over two downloads of known size the trace counted the bytes to
   within half a percent (the difference is encryption and headers).
+- On the same PC, as a standard user: the USB rows. A USB-C dock whose USB 3
+  link was not up was flagged, with the seven devices behind it; the two USB
+  drives showed their link speeds under Storage; the hover listed every device
+  by controller and hub, the two halves of a USB 3 hub were recognised as one
+  and left alone, and the dock's inner hubs were not reported again.
+- On the same PC, as an administrator: USB traffic. While a USB drive was read
+  at 17.9 MB/s, the trace counted every byte read plus the drive's 13-byte
+  status reply to each request, and nothing else; the drive's line and the
+  Traffic line showed 17.8 MB/s, 45% of its USB 2 link, and the dock held to
+  USB 2 was said to have carried almost nothing meanwhile.
 
 What has not, yet:
 
@@ -453,7 +489,9 @@ What has not, yet:
   2.5 GbE adapter linked at 1 Gbps and an idle card at reduced link speed were
   seen for real; a failing drive, a device on too few lanes, hardware error
   records, a dropping link and a pending restart have only been drawn from
-  invented data. The thresholds are first guesses.
+  invented data. So have the USB faults (overcurrent, not enough power or
+  bandwidth, a device that would not start), a hub whose streams fill its link,
+  and a 10 Gbps device held to 5 Gbps. The thresholds are first guesses.
 
 - **AMD RAID array and disk state.** Reading RAIDXpert2's report was written
   from AMD's description of it (RAID User Guide 53987) and tried on made-up
@@ -484,9 +522,10 @@ Not in the Health view: the adapter error counts are what the driver reports
 to Windows, not the physical-layer counters (CRC and symbol errors, cable
 diagnostics) that only vendor tools expose; Wi-Fi signal strength and duplex
 are not shown; CPU temperature needs a kernel driver and is not read; SATA
-drives report pass or fail, not individual SMART attributes; and drives behind
+drives report pass or fail, not individual SMART attributes; drives behind
 some RAID and USB bridges report nothing (AMD RAID arrays are the exception,
-where RAIDXpert2 is installed).
+where RAIDXpert2 is installed); and the current a USB device actually draws,
+which no PC port measures.
 
 ## Building and layout
 
@@ -497,7 +536,7 @@ instead, so a copy of Farsight that is already running does not block the build.
 | --- | --- |
 | `src/proto.h` | wire format shared by agent and viewer |
 | `src/collector.cpp` | all sampling code (used in-process for this PC, and by the agent) |
-| `src/iotrace.cpp` | the kernel event trace behind the Files view and per-process network traffic |
+| `src/iotrace.cpp` | the event trace behind the Files view, per-process network traffic and USB traffic |
 | `src/health.cpp` | the hardware checks behind the Health view |
 | `src/agent.cpp` | the remote agent: sample, write frames to stdout |
 | `src/model.h` | per-machine history and the SSH and WinRM connection threads |
@@ -511,7 +550,7 @@ Handy when something misbehaves:
 
 - `farsight-agent.exe --dump` prints one machine's readings as text.
 - `farsight-agent.exe --iodump` (as administrator) prints ten seconds of the
-  disk and network trace.
+  disk, network and USB trace.
 - `farsight-agent.exe --healthdump` prints the Health view's checks as text
   (as administrator for drive health and RAID state).
 - `farsight-agent.exe --whodump` prints who each process is (account, command

@@ -295,6 +295,7 @@ struct Host {
     struct HealthRow {
         uint8_t group = 0, index = proto::HEALTH_ALL, level = 0;
         std::wstring label, value, note;
+        std::wstring detail;   // shown on hover; see proto::HealthItem
     };
     std::vector<HealthRow> health;       // in group order
     int healthFlags = 0;                 // how many are not fine
@@ -567,13 +568,13 @@ struct Host {
             r.group = i.group < proto::HG_COUNT ? i.group : static_cast<uint8_t>(proto::HG_SYSTEM);
             r.index = i.index;
             r.level = std::min<uint8_t>(i.level, proto::HL_BAD);
-            r.label = widen(i.label); r.value = widen(i.value); r.note = widen(i.note);
+            r.label = widen(i.label); r.value = widen(i.value); r.note = widen(i.note); r.detail = widen(i.detail);
             if (i.headline && link.empty()) link = r.value;
             if (r.level) { flags++; worst = std::max<int>(worst, r.level); }
             rows.push_back(std::move(r));
         }
         // The order they are read in: what you would check first comes first.
-        static const int order[proto::HG_COUNT] = {5, 0, 1, 2, 3, 4};   // by HealthGroup: system last
+        static const int order[proto::HG_COUNT] = {6, 0, 1, 2, 3, 4, 5};   // by HealthGroup: USB, then system last
         std::stable_sort(rows.begin(), rows.end(), [](const HealthRow& a, const HealthRow& b) {
             return order[a.group] != order[b.group] ? order[a.group] < order[b.group]
                    : (a.group == proto::HG_GPU && a.index != b.index) ? a.index < b.index : false;

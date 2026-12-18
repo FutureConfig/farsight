@@ -23,6 +23,16 @@ const GUID kTcpIp = {0x9a280ac0, 0xc8e0, 0x11d1, {0x84, 0xe2, 0x00, 0xc0, 0x4f, 
 const GUID kUdpIp = {0xbf3a50c5, 0xa9c9, 0x4988, {0xa0, 0x05, 0x2d, 0xf0, 0xb7, 0xc8, 0x0f, 0x80}};
 const GUID kThread = {0x3d6fa8d1, 0xfe05, 0x11d0, {0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c}};
 
+// Microsoft-Windows-USB-UCX, the USB host controller extension: every USB 3
+// controller's transfers pass through it. Keywords: Default (devices coming and
+// going), HeadersBusTrace (each transfer's request block, without its data) and
+// Rundown (the controllers and devices already there, listed when enabled).
+const GUID kUcx = {0x36da592d, 0xe43a, 0x4e28, {0xaf, 0x6f, 0x4b, 0xc5, 0x7c, 0x5a, 0x11, 0xe8}};
+const ULONGLONG kUcxKeywords = 0x1 | 0x40 | 0x8000;
+// Of its events, only these: controllers (3 listed, 8 arriving), devices (5 listed, 14 arriving,
+// 15 leaving), and finished transfers (27 bulk and interrupt, 31 isochronous).
+const USHORT kUcxEvents[] = {3, 5, 8, 14, 15, 27, 31};
+
 const wchar_t kPrefix[] = L"Farsight-IO-";
 const size_t kMaxFiles = 48;      // files reported per window
 const size_t kMaxNames = 400000;  // file names remembered before starting over
@@ -212,6 +222,10 @@ struct IoTrace::Impl {
     int64_t devicesAt = 0;
     int diskTid = -2, diskSize = 8, diskFile = 24;   // payload offsets; -2 = not worked out yet
     Counters cnt;
+    bool sawEvent = false;
+    std::unordered_map<uint64_t, std::string> usbCtrls;   // USB controller -> "<PCI bus>.<device>.<function>"
+    std::unordered_map<uint64_t, IoUsb*> usbDevs;         // USB device -> the totals of the place it is plugged in
+    std::unordered_map<std::string, IoUsb> usbPlaces;     // place -> bytes moved there since tracing began
 
     // ---- files that were already open: listed by a second, short-lived session ----
     std::thread lister;
@@ -224,6 +238,13 @@ struct IoTrace::Impl {
     IoWindow published;
     int64_t publishedAt = 0;
     Counters cntPublished;
+    std::unordered_map<std::string, IoUsb> usbPublished;
+    uint64_t usbStrayAsked = 0;   // transfers that could not be placed, as of the last time the devices were asked for again
+    int64_t usbAskedAt = 0;
+    int usbAsks = 0;
+    std::atomic<bool> flowing{false};       // the consumer is receiving events
+    std::atomic<bool> usbOn{false};         // USB transfers are being traced
+    std::atomic<uint32_t> usbEnable{~0u};   // what enabling the USB provider last returned
 
     int64_t qpc() const {
         LARGE_INTEGER q;
@@ -341,15 +362,97 @@ struct IoTrace::Impl {
         conns.clear();
         cnt.nameMap = names.size() + older.entries.size();
         cnt.threadMap = threads.size();
+        std::unordered_map<std::string, IoUsb> usb = usbPlaces;
         std::lock_guard<std::mutex> lk(mu);
         w.seq = published.seq + 1;
         published = std::move(w);
         publishedAt = qpc();
         cntPublished = cnt;
+        usbPublished = std::move(usb);
+    }
+
+    // USB: which device each finished transfer was for, and how many bytes it moved.
+    // Payloads as Windows 10 and 11 lay them out on x64 (checked against the provider's manifest).
+    void usbEvent(USHORT id, const uint8_t* d, USHORT len) {
+        auto u16 = [&](int off) { uint16_t v = 0; if (off + 2 <= len) memcpy(&v, d + off, 2); return v; };
+        auto u32 = [&](int off) { uint32_t v = 0; if (off + 4 <= len) memcpy(&v, d + off, 4); return v; };
+        auto u64 = [&](int off) { uint64_t v = 0; if (off + 8 <= len) memcpy(&v, d + off, 8); return v; };
+        switch (id) {
+            case 3:   // a controller, there already or arriving: where it sits on the PCI bus
+            case 8:
+                if (len >= 24)
+                    usbCtrls[u64(0)] = std::to_string(u32(12)) + "." + std::to_string(u32(16)) + "." + std::to_string(u32(20));
+                break;
+            case 5:    // a device, there already or arriving: its controller, and the ports leading to it
+            case 14: {
+                const uint32_t depth = u32(28);
+                auto c = usbCtrls.find(u64(0));
+                if (len < 56 || depth < 1 || depth > 6 || c == usbCtrls.end()) {
+                    cnt.usbUnplaced++;
+                    break;
+                }
+                std::string place = c->second + "/";
+                for (uint32_t i = 0; i < depth; i++) place += (i ? "." : "") + std::to_string(u32(32 + 4 * i));
+                usbDevs[u64(16)] = &usbPlaces[place];
+                break;
+            }
+            case 15:   // a device leaving
+                usbDevs.erase(u64(16));
+                break;
+            case 27:     // a bulk or interrupt transfer finished: its request block (URB) starts at byte 40,
+            case 31: {   // an isochronous one's at 42, after the packet count
+                const int urb = id == 27 ? 40 : 42;
+                const uint16_t fn = u16(urb + 2);
+                const bool shaped = id == 27 ? fn == 0x09 || fn == 0x37 : fn == 0x0A || fn == 0x38;
+                if (len < urb + 40 || !shaped) {
+                    cnt.usbUnread++;
+                    break;
+                }
+                auto it = usbDevs.find(u64(8));
+                if (it == usbDevs.end()) {
+                    cnt.usbUnplaced++;
+                    break;
+                }
+                // Once done, the buffer length is what actually moved; bit 0 of the flags is the direction.
+                (u32(urb + 32) & 1 ? it->second->in : it->second->out) += u32(urb + 36);
+                cnt.usb++;
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    // Asks for USB transfers. Enabling also has the USB stack list the controllers
+    // and devices already there, so it is asked again if transfers turn up from a
+    // device that was missed.
+    void enableUsb() {
+        alignas(8) uint8_t buf[sizeof(EVENT_FILTER_EVENT_ID) + sizeof(kUcxEvents)] = {};
+        auto* f = reinterpret_cast<EVENT_FILTER_EVENT_ID*>(buf);
+        f->FilterIn = TRUE;
+        f->Count = static_cast<USHORT>(sizeof(kUcxEvents) / sizeof(kUcxEvents[0]));
+        memcpy(f->Events, kUcxEvents, sizeof(kUcxEvents));
+        EVENT_FILTER_DESCRIPTOR fd{};
+        fd.Ptr = reinterpret_cast<ULONGLONG>(f);
+        fd.Size = static_cast<ULONG>(offsetof(EVENT_FILTER_EVENT_ID, Events) + sizeof(kUcxEvents));
+        fd.Type = EVENT_FILTER_TYPE_EVENT_ID;
+        ENABLE_TRACE_PARAMETERS ep{};
+        ep.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
+        ep.EnableFilterDesc = &fd;
+        ep.FilterDescCount = 1;
+        ULONG e = EnableTraceEx2(session, &kUcx, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_VERBOSE, kUcxKeywords, 0, 0, &ep);
+        if (e != ERROR_SUCCESS)   // no event filters: take everything it sends
+            e = EnableTraceEx2(session, &kUcx, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_VERBOSE, kUcxKeywords, 0, 0, nullptr);
+        usbEnable = e;
+        if (e == ERROR_SUCCESS) usbOn = true;
     }
 
     void onEvent(EVENT_RECORD* r) {
         cnt.events++;
+        if (!sawEvent) {
+            sawEvent = true;
+            flowing = true;
+        }
         if (listReady.exchange(false)) {
             std::lock_guard<std::mutex> lk(listMu);
             older = std::move(listing);
@@ -437,6 +540,8 @@ struct IoTrace::Impl {
             if (op == 1 || op == 3) threads[u32(4)] = u32(0);   // started, or already running
             else if (op == 2 || op == 4) threads.erase(u32(4));
             cnt.threads++;
+        } else if (IsEqualGUID(g, kUcx)) {
+            usbEvent(r->EventHeader.EventDescriptor.Id, d, len);
         }
     }
 
@@ -528,7 +633,13 @@ struct IoTrace::Impl {
         loadDevices();
         status = Running;
         consumer = std::thread([this] { consume(); });
-        lister = std::thread([this] { listOpenFiles(); });
+        lister = std::thread([this] {
+            listOpenFiles();
+            // USB is asked for once events are arriving, so the list of devices
+            // that comes back at once has a reader.
+            for (int i = 0; i < 50 && !flowing && !g_closing; i++) Sleep(100);
+            if (!g_closing && status == Running) enableUsb();
+        });
     }
 
     void stop() {
@@ -557,6 +668,26 @@ bool IoTrace::latest(IoWindow& out) {
     return true;
 }
 
+bool IoTrace::usbTotals(std::unordered_map<std::string, IoUsb>& out) {
+    out.clear();
+    if (d->status != Running || !d->usbOn) return false;
+    bool askAgain = false;
+    {
+        std::lock_guard<std::mutex> lk(d->mu);
+        if (!d->published.seq || d->qpc() - d->publishedAt > d->freq * 3) return false;
+        out = d->usbPublished;
+        // Transfers from a device the list missed: ask for the list again, now and then.
+        if (d->cntPublished.usbUnplaced > d->usbStrayAsked && d->usbAsks < 10 && d->qpc() - d->usbAskedAt > d->freq * 30) {
+            d->usbStrayAsked = d->cntPublished.usbUnplaced;
+            d->usbAskedAt = d->qpc();
+            d->usbAsks++;
+            askAgain = true;
+        }
+    }
+    if (askAgain) d->enableUsb();
+    return true;
+}
+
 void IoTrace::shutdown() {
     g_closing = true;
     std::lock_guard<std::mutex> lk(g_sessionMu);
@@ -569,6 +700,7 @@ void IoTrace::shutdown() {
 IoTrace::Counters IoTrace::counters() const {
     std::lock_guard<std::mutex> lk(d->mu);
     Counters c = d->cntPublished;
+    c.usbEnable = d->usbEnable;
     if (d->session) {
         Props pr = makeProps();
         if (ControlTraceW(d->session, nullptr, &pr.p, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS)

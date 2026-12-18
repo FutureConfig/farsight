@@ -12,7 +12,7 @@
 namespace proto {
 
 constexpr uint32_t MAGIC = 0x54485346;   // "FSHT"
-constexpr uint16_t VERSION = 7;
+constexpr uint16_t VERSION = 8;
 constexpr uint32_t MAX_PAYLOAD = 8u << 20;
 
 enum FrameType : uint16_t { F_HELLO = 1, F_FAST = 2, F_SLOW = 3, F_HEALTH = 4, F_NET = 5 };
@@ -333,7 +333,7 @@ inline bool decode(Reader& r, Net& n) {
 // Facts about the hardware that should be boring: link speeds, error counters,
 // drive wear, settings that cost performance. The sampler puts them into
 // words; the viewer only lays them out, so a new check needs no new field.
-enum HealthGroup : uint8_t { HG_SYSTEM, HG_CPU, HG_MEMORY, HG_GPU, HG_STORAGE, HG_NETWORK, HG_COUNT };
+enum HealthGroup : uint8_t { HG_SYSTEM, HG_CPU, HG_MEMORY, HG_GPU, HG_STORAGE, HG_NETWORK, HG_USB, HG_COUNT };
 enum HealthLevel : uint8_t { HL_FINE, HL_NOTE, HL_WARN, HL_BAD };
 constexpr uint8_t HEALTH_ALL = 0xFF;
 
@@ -344,6 +344,9 @@ struct HealthItem {
     uint8_t headline = 0;         // 1 = the value belongs in that panel's header (the network link)
     std::string label, value;
     std::string note;             // what it means and what to look at, when it is not fine
+    // The facts behind the line, shown while the mouse is over it: one per '\n'-separated line.
+    // A line starting '#' is a heading, '!' one that is not fine; leading spaces indent.
+    std::string detail;
 };
 
 struct Health {
@@ -354,7 +357,7 @@ inline void encode(Writer& w, const Health& h) {
     w.put<uint16_t>(static_cast<uint16_t>(h.items.size()));
     for (auto& i : h.items) {
         w.put(i.group); w.put(i.index); w.put(i.level); w.put(i.headline);
-        w.str(i.label); w.str(i.value); w.str(i.note);
+        w.str(i.label); w.str(i.value); w.str(i.note); w.str(i.detail);
     }
 }
 
@@ -364,7 +367,7 @@ inline bool decode(Reader& r, Health& h) {
     for (uint16_t k = 0; k < n && r.ok; k++) {
         HealthItem i;
         i.group = r.get<uint8_t>(); i.index = r.get<uint8_t>(); i.level = r.get<uint8_t>(); i.headline = r.get<uint8_t>();
-        i.label = r.str(); i.value = r.str(); i.note = r.str();
+        i.label = r.str(); i.value = r.str(); i.note = r.str(); i.detail = r.str();
         h.items.push_back(std::move(i));
     }
     return r.ok;

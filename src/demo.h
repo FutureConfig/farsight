@@ -717,6 +717,77 @@ inline void health(int pi, proto::Health& out) {
     add(HG_NETWORK, HEALTH_ALL, HL_FINE, "Driver", nicDriver[pi]);
     add(HG_NETWORK, HEALTH_ALL, HL_FINE, "TCP retransmits", pi == 0 ? "0.2% of segments sent (1/s)" : "0.0% of segments sent (0/s)");
 
+    // USB: every machine's devices behind the "Connected" line's hover, and on the streaming PC the
+    // reason its capture card will not start. The agents run as administrators, so traffic is counted.
+    const std::string busyNote = "\n#Busy: the share of what the link carries in practice, about 40 MB/s at 480 Mbps"
+                                 "\n#(both ways together), 450 MB/s at 5 Gbps and 1 GB/s at 10 Gbps (each way).";
+    auto usb = [&](const char* connected, std::initializer_list<const char*> devices) {
+        add(HG_USB, HEALTH_ALL, HL_FINE, "Connected", connected);
+        std::string d;
+        for (const char* l : devices) d += (d.empty() ? "" : "\n") + std::string(l);
+        out.items.back().detail = d + "\n#mA: the most each device says it will draw. Nothing on a PC port measures it."
+                                      "\n#Reserves: bus time held for the device's audio, video and input streams."
+                                      "\n#Now: what moved over the last 5 seconds. In is to the computer, out to the device." +
+                                  busyNote;
+    };
+    auto traffic = [&](const char* value, std::initializer_list<const char*> lines) {
+        add(HG_USB, HEALTH_ALL, HL_FINE, "Traffic", value);
+        std::string d;
+        for (const char* l : lines) d += (d.empty() ? "" : "\n") + std::string(l);
+        out.items.back().detail = d + "\n#Now: the last 5 seconds. Up to: the most over the last minute." + busyNote;
+    };
+    if (pi == 0) {
+        usb("6 devices \xC2\xB7 2 hubs",
+            {"#AMD USB 3.20 eXtensible Host Controller \xC2\xB7 PCI bus 15, device 0, function 3",
+             "Keychron Q1 Pro \xC2\xB7 12 Mbps \xC2\xB7 asks for 500 mA \xC2\xB7 reserves 64 KB/s",
+             "Logitech USB Receiver \xC2\xB7 12 Mbps \xC2\xB7 asks for 98 mA \xC2\xB7 reserves 24 KB/s",
+             "#AMD USB 3.20 eXtensible Host Controller \xC2\xB7 PCI bus 16, device 0, function 0",
+             "USB3.2 Hub \xC2\xB7 5 Gbps \xC2\xB7 own power",
+             "USB2.1 Hub \xC2\xB7 480 Mbps \xC2\xB7 own power \xC2\xB7 devices on it reserve 130 KB/s, under 1% of its link \xC2\xB7 38 KB/s out now",
+             "  AURA LED Controller \xC2\xB7 12 Mbps \xC2\xB7 asks for 100 mA \xC2\xB7 reserves 64 KB/s",
+             "  Bluetooth Radio \xC2\xB7 12 Mbps \xC2\xB7 asks for 100 mA \xC2\xB7 reserves 66 KB/s \xC2\xB7 38 KB/s out now",
+             "Logitech BRIO \xC2\xB7 5 Gbps \xC2\xB7 asks for 896 mA",
+             "YubiKey OTP+FIDO+CCID \xC2\xB7 12 Mbps \xC2\xB7 asks for 30 mA \xC2\xB7 reserves 64 KB/s"});
+        traffic("38 KB/s", {"#AMD USB 3.20 eXtensible Host Controller \xC2\xB7 PCI bus 16, device 0, function 0 \xC2\xB7 38 KB/s",
+                            "  USB2.1 Hub \xC2\xB7 480 Mbps \xC2\xB7 38 KB/s out"});
+    } else if (pi == 1) {
+        usb("5 devices",
+            {"#AMD USB 3.20 eXtensible Host Controller \xC2\xB7 PCI bus 6, device 0, function 3",
+             "Logi Bolt Receiver \xC2\xB7 12 Mbps \xC2\xB7 asks for 98 mA \xC2\xB7 reserves 40 KB/s",
+             "Jabra Link 380 \xC2\xB7 12 Mbps \xC2\xB7 asks for 100 mA \xC2\xB7 reserves 213 KB/s \xC2\xB7 32 KB/s in, 96 KB/s out now, link 13% busy",
+             "#AMD USB 3.20 eXtensible Host Controller \xC2\xB7 PCI bus 70, device 0, function 3",
+             "ASRock LED Controller \xC2\xB7 12 Mbps \xC2\xB7 asks for 100 mA \xC2\xB7 reserves 64 KB/s",
+             "SpaceMouse Pro \xC2\xB7 12 Mbps \xC2\xB7 asks for 100 mA \xC2\xB7 reserves 12 KB/s",
+             "HX1500i \xC2\xB7 12 Mbps \xC2\xB7 own power \xC2\xB7 reserves 64 KB/s"});
+        traffic("128 KB/s", {"#AMD USB 3.20 eXtensible Host Controller \xC2\xB7 PCI bus 6, device 0, function 3 \xC2\xB7 128 KB/s",
+                             "  Jabra Link 380 \xC2\xB7 12 Mbps \xC2\xB7 32 KB/s in, 96 KB/s out, link 13% busy"});
+    } else if (pi == 2) {
+        usb("7 devices \xC2\xB7 1 hub",
+            {"#Intel(R) USB 3.20 eXtensible Host Controller",
+             "!Game Capture HD60 X \xC2\xB7 480 Mbps (can do USB 3) \xC2\xB7 asks for 500 mA",
+             "Stream Deck MK.2 \xC2\xB7 12 Mbps \xC2\xB7 asks for 500 mA \xC2\xB7 reserves 64 KB/s",
+             "Elgato Wave:3 \xC2\xB7 12 Mbps \xC2\xB7 asks for 500 mA \xC2\xB7 reserves 291 KB/s \xC2\xB7 144 KB/s in now, link 14% busy",
+             "Logitech BRIO \xC2\xB7 5 Gbps \xC2\xB7 asks for 896 mA \xC2\xB7 reserves at least 8.2 MB/s \xC2\xB7 8.1 MB/s in now",
+             "USB2.0 Hub \xC2\xB7 480 Mbps \xC2\xB7 own power \xC2\xB7 devices on it reserve 152 KB/s, under 1% of its link",
+             "  Razer BlackWidow V4 \xC2\xB7 12 Mbps \xC2\xB7 asks for 500 mA \xC2\xB7 reserves 128 KB/s",
+             "  Razer Basilisk V3 \xC2\xB7 12 Mbps \xC2\xB7 asks for 100 mA \xC2\xB7 reserves 24 KB/s",
+             "Intel(R) Wireless Bluetooth(R) \xC2\xB7 12 Mbps \xC2\xB7 asks for 100 mA \xC2\xB7 reserves 66 KB/s"});
+        traffic("8.2 MB/s", {"#Intel(R) USB 3.20 eXtensible Host Controller \xC2\xB7 8.2 MB/s",
+                             "  Logitech BRIO \xC2\xB7 5 Gbps \xC2\xB7 8.1 MB/s in \xC2\xB7 up to 8.2 MB/s",
+                             "  Elgato Wave:3 \xC2\xB7 12 Mbps \xC2\xB7 144 KB/s in, link 14% busy"});
+        add(HG_USB, HEALTH_ALL, HL_WARN, "USB link", std::string("Game Capture HD60 X at 480 Mbps") + DOT + "can do USB 3",
+            "The port and the device both do USB 3, but their USB 3 link is not up. Usually a cable that only carries USB 2 "
+            "(charging cables and some Thunderbolt 3 cables), or a plug not fully in; turning a USB-C plug over is worth a try. "
+            "Nothing much has crossed it over the last minute.");
+    } else {
+        usb("2 devices \xC2\xB7 1 hub",
+            {"#Intel(R) USB 3.10 eXtensible Host Controller",
+             "USB 2.0 Hub \xC2\xB7 480 Mbps \xC2\xB7 own power \xC2\xB7 devices on it reserve 16 KB/s, under 1% of its link",
+             "  Virtual Keyboard and Mouse \xC2\xB7 12 Mbps \xC2\xB7 asks for 100 mA \xC2\xB7 reserves 16 KB/s",
+             "Back-UPS RS 1500MS2 FW:969.e2 .I USB FW:e2 \xC2\xB7 12 Mbps \xC2\xB7 own power"});
+        traffic("under 10 KB/s", {"#Nothing has moved more than 10 KB/s over the last minute."});
+    }
+
     add(HG_SYSTEM, HEALTH_ALL, HL_FINE, "Hardware errors", "none logged since boot");
     if (pi == 2)
         add(HG_SYSTEM, HEALTH_ALL, HL_WARN, "Device", "Elgato Game Capture HD60 X cannot start (code 10)",

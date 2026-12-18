@@ -1184,6 +1184,7 @@ void Collector::sampleHealth(proto::Health& out) {
             if (kv.second > ctx.topRetransmits) { ctx.topRetransmits = kv.second; ctx.topRetransmitter = kv.first; }
         s.retrans.clear();
     }
+    ctx.usbTraced = s.io.usbTotals(ctx.usbBytes);
     out = proto::Health{};
     s.health.sample(ctx, out);
 }

@@ -1,5 +1,5 @@
-// Per-process network traffic, and which files the disks are busy with.
-// Windows only exposes this through a kernel event trace, which needs an
+// Per-process network traffic, which files the disks are busy with, and what
+// each USB device moves. Windows only exposes this through an event trace, which needs an
 // administrator token: remote sessions for an administrator account have one,
 // a normally started viewer does not. Without it status() says so and
 // everything else in Farsight carries on as before.
@@ -32,6 +32,12 @@ struct IoConn {
     uint64_t sent = 0, received = 0;   // bytes
 };
 
+// What one USB device has moved. Sizes only: the trace never asks for what the
+// transfers carry.
+struct IoUsb {
+    uint64_t in = 0, out = 0;   // bytes, device to computer and computer to device
+};
+
 // Totals over one stretch of time (about a second).
 struct IoWindow {
     uint64_t seq = 0;       // 0 = nothing measured yet
@@ -55,6 +61,11 @@ public:
     // when tracing is off or nothing has arrived for a while.
     bool latest(IoWindow& out);
 
+    // Bytes each USB device has moved since tracing began, by where it is plugged
+    // in: "<PCI bus>.<device>.<function>/<root port>.<hub port>...". False when
+    // USB transfers are not being traced.
+    bool usbTotals(std::unordered_map<std::string, IoUsb>& out);
+
     // Stop this process's trace session. A session outlives its process unless
     // it is stopped, so every exit path calls this.
     static void shutdown();
@@ -62,6 +73,8 @@ public:
     // Diagnostics for --iodump.
     struct Counters {
         uint64_t events = 0, disk = 0, names = 0, net = 0, threads = 0, unnamedDisk = 0, unknownThread = 0, lost = 0;
+        uint64_t usb = 0, usbUnplaced = 0, usbUnread = 0;   // USB transfers counted, from a device not yet placed, not laid out as expected
+        uint32_t usbEnable = ~0u;                           // what enabling the USB provider returned
         size_t nameMap = 0, threadMap = 0;
         bool tdh = false;
     };

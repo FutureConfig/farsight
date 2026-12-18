@@ -3,10 +3,12 @@
 // here is read-only and comes from documented Windows interfaces; what a
 // machine does not report is left out rather than guessed.
 #pragma once
+#include "iotrace.h"
 #include "proto.h"
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace health {
@@ -22,6 +24,8 @@ struct Context {
     std::vector<int> disks;         // physical drive numbers, in Hello order
     std::string topRetransmitter;   // the process behind most TCP retransmits since the last sample, when known
     uint64_t topRetransmits = 0;
+    bool usbTraced = false;                            // an administrator's trace is counting USB transfers,
+    std::unordered_map<std::string, IoUsb> usbBytes;   // and this is what each device has moved, by where it is plugged in
 };
 
 // The output of AMD RAIDXpert2's `rcadm -M -qa` as health rows: one for each
