@@ -14,7 +14,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20%7C%20Server-0078D4?logo=windows11&logoColor=white" alt="Windows 10, 11 and Server">
   <img src="https://img.shields.io/badge/C%2B%2B20-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++20, Win32 and Direct2D">
-  <img src="https://img.shields.io/badge/single%20exe-about%201.8%20MB-1FD5FF" alt="Single exe of about 1.8 MB">
+  <img src="https://img.shields.io/badge/single%20exe-about%202.1%20MB-1FD5FF" alt="Single exe of about 2.1 MB">
   <img src="https://img.shields.io/badge/licence-MIT-6DFF45" alt="MIT licence">
 </p>
 
@@ -69,7 +69,8 @@ missing: open it, and every machine is just *there*, moving.
   sRGB. On an SDR display it simply looks sharp.
 - **Smooth, and cheap.** Graphs scroll at your monitor's refresh rate from cached
   GPU geometry, for a fraction of a millisecond of CPU per frame.
-- **Small.** One executable of about 1.8 MB. No installer and no runtime.
+- **Small.** One executable of about 2.1 MB. No installer and no runtime, and it
+  [updates itself](#updates) when you say so.
   [Usage statistics](#usage-statistics) are anonymous, and you can switch them off.
 
 ## See it in ten seconds
@@ -130,7 +131,8 @@ Based on each tool's own documentation at the time of writing. Corrections welco
 
 **1. Get it.** Download `farsight.exe` from the
 [latest release](https://github.com/FutureConfig/farsight/releases/latest). That
-one file is the whole program; put it anywhere.
+one file is the whole program; put it anywhere. From then on Farsight tells you
+when there is a newer version and can [update itself](#updates).
 
 The exe is not code-signed yet, so Windows SmartScreen will warn the first time
 you run it (*More info*, then *Run anyway*). If you would rather not trust a
@@ -198,6 +200,7 @@ it are in **[docs/SETUP.md](docs/SETUP.md)**.
 | See what each USB device is moving, and how busy each link is | the same list, and **Traffic** under **USB**: rest on it for each of the computer's ports in use |
 | See frame time | F3, or **Settings** |
 | Choose what Farsight reports about its own use | **Settings**, then **Usage statistics** |
+| Update Farsight | **Install update** on the bar that appears when a newer version is out, or **Settings**, then **Updates** |
 
 The Files view, the Net column, the traffic figure for each connection, USB
 traffic, Clear standby, drive health and the name of the program behind resent
@@ -386,13 +389,44 @@ A tool that copies a program to other computers should be plain about it.
   to save, all under `%APPDATA%\Farsight`. An SSH key is created only if you had
   none, and only after asking.
 - **To the internet:** only the viewer's own [usage statistics](#usage-statistics),
-  which are anonymous and can be switched off. A watched PC sends nothing
-  anywhere but back to your viewer. There is no account, no cloud service and no
-  update check. The source is all here.
+  which are anonymous and can be switched off, and its [update check](#updates),
+  which can be too. A watched PC sends nothing anywhere but back to your viewer.
+  There is no account and no cloud service. The source is all here.
 
 Security software may still object: pushing and running an executable remotely
 is the same shape as tools it is right to be wary of. If a helper is quarantined,
 the machine's card says the agent could not be copied or started.
+
+## Updates
+
+When it starts, and once a day while it runs, Farsight asks GitHub for this
+repository's latest release. That is one request to `api.github.com`, carrying
+Farsight's version and nothing else (GitHub sees the address it comes from, as
+it does for any visit). A newer version is only offered, in a bar along the
+bottom of the window, with **What's new** for its release notes; **Not now**
+puts the bar away until Farsight next checks. Nothing is downloaded until you
+click **Install update**. Then Farsight:
+
+- asks GitHub again, so it installs the latest release as it stands then;
+- downloads that release's `farsight.exe` into the folder the running copy is in;
+- checks the download against the release: the size GitHub lists, the SHA-256
+  checksum published beside it as `farsight.exe.sha256`, that it is a Windows
+  program, and the version written inside it;
+- renames the running copy `farsight.exe.old`, gives the download its name and
+  restarts. Your machines, settings and sign-ins carry over, a note says which
+  version it was updated from, and the new copy deletes the old one.
+
+If a check fails, nothing is replaced, the download is deleted and the bar says
+why. A copy that cannot replace itself offers the release's download page
+instead. That is a copy in a folder it cannot write to, such as Program Files
+without administrator rights, or one built from source, which is yours to
+rebuild.
+
+**Settings**, then **Updates**, has the switch for the daily check, **Check
+now** and a link to every release. With the switch off, Farsight asks only when
+you click **Check now**, and so does the demo. Where it asks is not in the code:
+it is the `update_url` line of [`farsight.params`](farsight.params). Empty that
+value and the build never asks at all.
 
 ## Usage statistics
 
@@ -421,11 +455,12 @@ along the bottom of the window. Saying yes adds:
 
 | Event | What it says |
 | --- | --- |
-| `app_started` (more fields) | this PC's processor count, memory, screen size, monitor count and display scaling; the kind of folder the exe runs from (Downloads, Desktop, Program Files, not the path); whether Farsight is elevated; how many machines are in the list and how many are pinned to SSH or WinRM; sample rate, time window, HDR on or off and its level, graphs or heat map, chip level, how many panes are hidden and whether the layout was changed |
+| `app_started` (more fields) | this PC's processor count, memory, screen size, monitor count and display scaling; the kind of folder the exe runs from (Downloads, Desktop, Program Files, not the path); whether Farsight is elevated; how many machines are in the list and how many are pinned to SSH or WinRM; sample rate, time window, HDR on or off and its level, graphs or heat map, chip level, how many panes are hidden and whether the layout was changed; whether the update check is on |
 | `feature_used` | the first use in a session of: the Files view, the Health view, the Connections view, the heat map, moving, resizing or hiding a pane, resetting the layout, Settings, End process, Clear standby, adding or removing a machine, copying a setup command, Restart as administrator, an SSH session, a WinRM session |
 | `daily_summary` | once a day: hours running, machines in the list, how many are connected, and over which transport |
 | `session_ended` | how long Farsight ran and how many machines were in the list |
 | `telemetry_enabled`, `app_upgraded` | that detailed usage was switched on, and a change of version |
+| `update_failed` | that an update could not be installed: the versions it was from and to, the step (download, verify or install) and the reason, from a fixed list |
 
 **Never sent, in either kind:** the name or address of any machine, yours or the
 ones you watch; user names; process names; file names or paths; anything you
@@ -502,6 +537,11 @@ What has not, yet:
   reports, not yet on a real one. `farsight-agent.exe --raidparse <file>` shows
   what Farsight makes of a saved `rcadm -M -qa` report; if it gets yours wrong,
   that file is what a bug report needs (it contains drive serial numbers).
+- **An update from one real release to the next.** The check, the download,
+  each refusal, and the swap and restart were run between two test builds
+  against a stand-in for GitHub on the same PC; the check alone was also made
+  against GitHub itself. Releases from before updates were added cannot update
+  themselves: download the first one that can by hand.
 - **Usage statistics over time.** What is sent, the two switches and the log
   were checked against a stand-in on the same PC, and one test session was sent
   to Aptabase and shown there. The once-a-day events and the daily limit have
@@ -535,6 +575,9 @@ which no PC port measures.
 
 `build.cmd` builds everything; `build.cmd dev` writes `build\farsight-dev.exe`
 instead, so a copy of Farsight that is already running does not block the build.
+A full build also writes `build\farsight.exe.sha256`. A release carries both
+files, under those names, because they are what an update looks for. The
+version number lives in `src/version.h`; `src/farsight.manifest` repeats it.
 
 | File | Purpose |
 | --- | --- |
@@ -546,7 +589,10 @@ instead, so a copy of Farsight that is already running does not block the build.
 | `src/model.h` | per-machine history and the SSH and WinRM connection threads |
 | `src/app.cpp` | window, HDR renderer, UI |
 | `src/telemetry.cpp` | the viewer's anonymous usage statistics (not part of the agent) |
-| `farsight.params` | configuration kept out of the code: the Aptabase key and the privacy link. The build packs it into the exe |
+| `src/update.cpp` | the viewer's update check and self-update (not part of the agent) |
+| `src/version.h` | the version number, for the exe's version resource, the update check and usage statistics |
+| `src/params.h` | reads the copy of `farsight.params` packed into the exe |
+| `farsight.params` | configuration kept out of the code: the Aptabase key, the privacy link and where updates come from. The build packs it into the exe |
 | `src/demo.h` | the invented machines behind `--demo` |
 | `setup/Enable-FarsightTarget.ps1` | prepares a PC to be watched (SSH or WinRM), with undo |
 
@@ -569,6 +615,11 @@ Handy when something misbehaves:
   and `FARSIGHT_TELEMETRY_DEBUG=1` marks them as coming from a test build, which
   Aptabase keeps apart from real use. A copy run from a `build` folder is marked
   that way by itself.
+- `farsight.exe --selftest-update <file>` asks for the latest release once, as
+  the daily check does, and writes what came back to `<file>`, including whether
+  this copy could replace itself. Nothing is downloaded.
+- `FARSIGHT_UPDATE_URL=http://127.0.0.1:<port>/<path>` asks a stand-in on this
+  PC for the latest release instead of GitHub (only a local address is accepted).
 
 ## Licence
 

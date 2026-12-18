@@ -6,6 +6,8 @@
 #include "model.h"
 #include "demo.h"
 #include "telemetry.h"
+#include "update.h"
+#include "version.h"
 
 #include <windowsx.h>
 #include <shellapi.h>
@@ -50,7 +52,7 @@ static struct {
 } g_in;
 
 enum ReqKind { REQ_HOST_MENU = 1, REQ_PROC_MENU, REQ_ADD, REQ_REMOVE, REQ_COPY_SSH, REQ_COPY_WINRM, REQ_ELEVATE, REQ_PURGE,
-               REQ_PANE_MENU, REQ_OPEN_FOLDER, REQ_OPEN_USAGE_LOG, REQ_OPEN_PRIVACY };
+               REQ_PANE_MENU, REQ_OPEN_FOLDER, REQ_OPEN_USAGE_LOG, REQ_OPEN_PRIVACY, REQ_OPEN_URL, REQ_RESTART };
 struct UiReq {
     int kind = 0, hostId = 0;
     uint32_t pid = 0;
@@ -1831,8 +1833,8 @@ static uint64_t gkey(const Host& h, int slot, int variant = 0) {
 // Adding and removing machines happens in the app's own UI. A dialog is drawn
 // entirely in the per-frame pass, so it sits above the graphs, which keep
 // running dimmed underneath.
-enum { M_NONE, M_ADD, M_REMOVE, M_PURGE, M_SETTINGS, M_USAGE };
-constexpr wchar_t kVersion[] = L"0.4.0";
+enum { M_NONE, M_ADD, M_REMOVE, M_PURGE, M_SETTINGS, M_USAGE, M_UPDATES };
+constexpr wchar_t kVersion[] = L"" FARSIGHT_VERSION;
 
 static bool isElevated() {
     static const bool yes = [] {
@@ -1899,7 +1901,8 @@ static telemetry::Props usageExtras() {
         .s("processors_view", g_coresView == 1 ? "heat_map" : "graphs")
         .n("health_chips", g_chipLevel)
         .n("panes_hidden", hidden)
-        .b("custom_layout", g_root && layoutText(*g_root) != layoutText(*defaultLayout()));
+        .b("custom_layout", g_root && layoutText(*g_root) != layoutText(*defaultLayout()))
+        .b("update_check", update::automatic());
     return p;
 }
 
@@ -2007,6 +2010,139 @@ static void textField(TextField& f, const R& r, const std::wstring& placeholder,
     if (!f.all && fmod(now, 1.1) < 0.6)
         fill({r.x + padX + textW(F_BODY, f.text.substr(0, f.caret)), r.y + 8, 1.5f, r.h - 16}, col(pal::text));
     clipPop();
+}
+
+// ------------------------------------------------------------- updates ----
+// A newer version is offered in a bar along the bottom; Settings has an Updates
+// dialog with the switch for the daily check. The work is in update.cpp.
+static bool g_restart = false;        // window thread: a new version is in place; start it once settings are saved
+static std::wstring g_updatedFrom;    // --updated=: this run replaced that version (a note until it is dismissed)
+static int64_t g_updateHiddenAt = -1; // "Not now": the bar stays away until a later check finds the version again
+
+// "today at 14:05", "yesterday at 09:12", "on 3 Dec at 14:05", as this PC writes times.
+static std::wstring whenStr(int64_t unixSec) {
+    const uint64_t t = (static_cast<uint64_t>(unixSec) + 11644473600ull) * 10000000ull;
+    const FILETIME ft{static_cast<DWORD>(t), static_cast<DWORD>(t >> 32)};
+    SYSTEMTIME utc{}, st{}, now{};
+    FileTimeToSystemTime(&ft, &utc);
+    if (!SystemTimeToTzSpecificLocalTime(nullptr, &utc, &st)) st = utc;
+    GetLocalTime(&now);
+    auto day = [](const SYSTEMTIME& s) {
+        FILETIME f{};
+        SystemTimeToFileTime(&s, &f);
+        return static_cast<int64_t>(((static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime) / 864000000000ull);
+    };
+    wchar_t clock[32] = L"", date[32] = L"";
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, clock, 32);
+    const int64_t ago = day(now) - day(st);
+    if (ago == 0) return std::wstring(L"today at ") + clock;
+    if (ago == 1) return std::wstring(L"yesterday at ") + clock;
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"d MMM", date, 32, nullptr);
+    return std::wstring(L"on ") + date + L" at " + clock;
+}
+
+// A note from the updater as a sentence of its own.
+static std::wstring sentence(std::wstring s) {
+    if (s.empty()) return s;
+    s[0] = towupper(s[0]);
+    if (s.back() != L'.') s += L'.';
+    return s;
+}
+
+// Where updating stands, in a line.
+static std::wstring updateLine(const update::Status& u) {
+    using update::Phase;
+    switch (u.phase) {
+        case Phase::Off: return u.note;
+        case Phase::Idle: return u.checkedAt ? L"Last checked " + whenStr(u.checkedAt) + L"." : L"Not checked yet.";
+        case Phase::Checking: return L"Asking GitHub for the latest release\x2026";
+        case Phase::Latest: return L"Farsight " + u.current + L" is the latest version. Checked " + whenStr(u.checkedAt) + L".";
+        case Phase::CheckFailed: return L"Could not check for updates: " + u.note + L".";
+        case Phase::Available:
+            return L"Farsight " + u.latest + L" is available" + (u.published.empty() ? std::wstring() : L", released " + u.published) +
+                   L". You have " + u.current + L".";
+        case Phase::Downloading:
+            return fmt(L"Downloading Farsight %s\x2026 %d%%", u.latest.c_str(), static_cast<int>(u.progress * 100 + 0.5));
+        case Phase::Installing: return L"Checking the download and putting Farsight " + u.latest + L" in place\x2026";
+        case Phase::Restarting: return L"Restarting with Farsight " + u.latest + L"\x2026";
+        case Phase::Failed: return L"Farsight " + u.latest + L" could not be installed: " + u.note + L". This copy is unchanged.";
+    }
+    return {};
+}
+
+static bool updateBarShown(const update::Status& u) {
+    using update::Phase;
+    switch (u.phase) {
+        case Phase::Available:
+        case Phase::Failed: return u.checkedAt != g_updateHiddenAt;
+        case Phase::Downloading:
+        case Phase::Installing:
+        case Phase::Restarting: return true;
+        default: return !g_updatedFrom.empty();
+    }
+}
+
+// The bar along the bottom: a newer version, its download, or (on the first run
+// after an update) a note that it happened.
+static void updateBar(const R& bar, const update::Status& u) {
+    using update::Phase;
+    rfill(bar, 12, col(pal::panel));
+    rstroke(bar, 12, acc(pal::ok, 0.45f, 0.15f));
+    float right = bar.r() - 12;
+    auto btn = [&](const wchar_t* label, int style = 0) {   // laid out from the right-hand end leftwards
+        const float w = std::max(100.f, textW(style ? F_BOLD : F_BODY, label) + 32);
+        const R r{right - w, bar.y + 8, w, 32};
+        right = r.x - 8;
+        return button(r, label, style);
+    };
+    std::wstring title, sub;
+    D2D1_COLOR_F subColor = col(pal::dim);
+    switch (u.phase) {
+        case Phase::Available:
+        case Phase::Failed: {
+            const bool failed = u.phase == Phase::Failed;
+            title = failed ? L"Farsight " + u.latest + L" could not be installed"
+                           : L"Farsight " + u.latest + L" is available. You have " + u.current + L".";
+            if (failed) {
+                sub = sentence(u.note) + L" This copy is unchanged.";
+                subColor = acc(pal::bad, 1.f);
+            } else if (!u.canInstall) {
+                sub = u.note;
+                subColor = acc(pal::warn, 1.f);
+            } else {
+                sub = L"Install update downloads it, checks it against the checksum published with it and restarts Farsight. "
+                      L"Your machines and settings carry over.";
+            }
+            if (btn(L"Not now")) g_updateHiddenAt = u.checkedAt;
+            if (!u.canInstall) {
+                if (btn(L"Download page", 1)) post(new UiReq{REQ_OPEN_URL, 0, 0, u.notesUrl});
+            } else {
+                if (btn(failed ? L"Release page" : L"What's new")) post(new UiReq{REQ_OPEN_URL, 0, 0, u.notesUrl});
+                if (btn(failed ? L"Try again" : L"Install update", 1)) update::install();
+            }
+            break;
+        }
+        case Phase::Downloading:
+        case Phase::Installing:
+        case Phase::Restarting: {
+            title = updateLine(u);
+            sub = L"Farsight restarts by itself when the new version is in place. Your machines and settings carry over.";
+            const float track = bar.w - 32, part = u.phase == Phase::Downloading ? static_cast<float>(u.progress) : 1.f;
+            fill({bar.x + 16, bar.b() - 7, track, 3}, col(pal::track));
+            fill({bar.x + 16, bar.b() - 7, track * part, 3}, acc(pal::ok, 0.9f, 0.3f));
+            break;
+        }
+        default: {   // the first run after an update
+            title = L"Farsight is now " + u.current + L".";
+            sub = L"Updated from " + g_updatedFrom + L". Your machines, settings and sign-ins carried over.";
+            if (btn(L"What's new")) post(new UiReq{REQ_OPEN_URL, 0, 0, update::notesUrl(u.current)});
+            if (btn(L"OK", 1)) g_updatedFrom.clear();
+            break;
+        }
+    }
+    const float tw = right - 8 - (bar.x + 16);
+    text(bar.x + 16, bar.y + 6, F_BOLD, col(pal::text), fit(F_BOLD, title, tw));
+    text(bar.x + 16, bar.y + 26, F_SMALL, subColor, fit(F_SMALL, sub, tw));
 }
 
 static void modal(double now) {
@@ -2148,10 +2284,74 @@ static void modal(double now) {
         text(x0, box.b() - 38, F_SMALL, col(pal::faint), fmt(L"Farsight %s", kVersion));
         R done{box.r() - 28 - 110, box.b() - 24 - 36, 110, 36};
         R usage{done.x - 10 - 160, done.y, 160, 36};
+        R updates{usage.x - 10 - 110, done.y, 110, 36};
+        const update::Phase up = update::status().phase;
+        const bool openUpdates = button(updates, L"Updates", up == update::Phase::Available || up == update::Phase::Failed ? 1 : 0);
         const bool openUsage = button(usage, L"Usage statistics");
         const bool close = button(done, L"Done", 1) || enter || esc;
         if (openUsage) g_modal.kind = M_USAGE;
+        else if (openUpdates) g_modal.kind = M_UPDATES;
         else if (close) g_modal.kind = M_NONE;
+        return;
+    }
+
+    if (g_modal.kind == M_UPDATES) {
+        // Where updating stands, the switch for the daily check, and a check on demand.
+        using update::Phase;
+        const update::Status u = update::status();
+        const bool on = u.phase != Phase::Off;
+        const bool busy = u.phase == Phase::Checking || u.phase == Phase::Downloading || u.phase == Phase::Installing ||
+                          u.phase == Phase::Restarting;
+        const float bh = on ? 356.f : 190.f;
+        R box{(G.W - 620) * 0.5f, std::max(12.f, (G.H - bh) * 0.5f), 620, bh};
+        rfill(box, 14, col(0x0F131B));
+        rstroke(box, 14, col(0x2A3550));
+        const float x0 = box.x + 28, w = box.w - 56;
+        float y = box.y + 22;
+        text(x0, y, F_MED, col(pal::text), L"Updates");
+        y += 42;
+        auto note = [&](const std::wstring& s, const D2D1_COLOR_F& c) {
+            for (auto& line : wrapText(F_SMALL, s, w)) {
+                text(x0, y, F_SMALL, c, line);
+                y += 18;
+            }
+        };
+        if (!on) {
+            note(u.note, col(pal::dim));
+        } else {
+            note(L"When Farsight starts, and once a day while it runs, it asks GitHub whether there is a newer release. A new "
+                 L"version is only offered: nothing is downloaded until you choose to install it.",
+                 col(pal::dim));
+            y += 12;
+            text(x0, y + 6, F_BOLD, col(pal::text), L"Check for updates");
+            float endX = 0;
+            if (int v = segmentedAt(x0 + w - 104, y, {L"Off", L"On"}, update::automatic() ? 1 : 0, endX); v >= 0)
+                update::setAutomatic(v == 1);
+            y += 38;
+            note(L"Installing downloads farsight.exe from the release, checks it against the SHA-256 checksum published with "
+                 L"it, puts it in place of this copy and restarts Farsight. Machines, settings and sign-ins carry over.",
+                 col(pal::dim));
+            y += 14;
+            note(updateLine(u), u.phase == Phase::Latest ? acc(pal::ok, 1.f)
+                                : u.phase == Phase::CheckFailed || u.phase == Phase::Failed ? acc(pal::bad, 1.f)
+                                                                                            : col(pal::text));
+            if (u.phase == Phase::Available && !u.canInstall) note(u.note, acc(pal::warn, 1.f));
+        }
+        R done{box.r() - 28 - 110, box.b() - 24 - 36, 110, 36};
+        float bx = x0;
+        if (on) {
+            if (button({bx, done.y, 130, 36}, L"Check now") && !busy) update::check();
+            bx += 140;
+        }
+        const std::wstring all = update::releasesUrl();
+        if (!all.empty() && button({bx, done.y, 130, 36}, L"All releases")) post(new UiReq{REQ_OPEN_URL, 0, 0, all});
+        const bool offer = (u.phase == Phase::Available || u.phase == Phase::Failed) && u.canInstall;
+        if (offer && button({done.x - 10 - 150, done.y, 150, 36}, u.phase == Phase::Failed ? L"Try again" : L"Install update", 1)) {
+            update::install();
+            g_updateHiddenAt = -1;   // the bar along the bottom shows how it goes, even after "Not now"
+            g_modal.kind = M_NONE;
+        }
+        if (button(done, L"Done", offer ? 0 : 1) || enter || esc) g_modal.kind = M_NONE;
         return;
     }
 
@@ -3828,8 +4028,12 @@ static void drawFrame(double now, float dt) {
     updateDrag(modalOpen);
     // Until detailed usage statistics have been answered, a bar along the bottom asks, once.
     const bool askUsage = telemetry::undecided() && G.W >= 700;
-    const float askH = askUsage ? 58.f : 0.f;
-    const R area{12, 62, G.W - 24, G.H - 62 - 12 - askH};
+    // Above it, while there is a newer version (or this run is one), the update bar.
+    static update::Status ust;
+    if (update::seq() != ust.seq) ust = update::status();
+    const bool showUpdate = updateBarShown(ust) && G.W >= 700;
+    const float barsH = (askUsage ? 58.f : 0.f) + (showUpdate ? 58.f : 0.f);
+    const R area{12, 62, G.W - 24, G.H - 62 - 12 - barsH};
     const bool roomForPanes = area.w >= 200 && area.h >= 150;
     if (roomForPanes) place(*g_root, area);
     std::vector<Node*> leaves;
@@ -3847,6 +4051,7 @@ static void drawFrame(double now, float dt) {
     mix(g_sortCol); mix(g_sortDesc); mix(g_fileSort); mix(g_fileDesc); mix(g_showStats); mix(static_cast<uint64_t>(now * 4.0));
     mix(g_connMode); mix(g_connSort[0]); mix(g_connSort[1]); mix(g_connDesc[0]); mix(g_connDesc[1]);
     mix(g_modal.kind); mix(g_layoutRev); mix(g_coresView); mix(g_chipLevel); mix(g_drag.kind); mix(askUsage);
+    mix(showUpdate); mix(ust.seq);
     for (float v : g_scroll) {
         uint32_t scrollBits;
         memcpy(&scrollBits, &v, 4);
@@ -3939,6 +4144,10 @@ static void drawFrame(double now, float dt) {
             if (button(yes, L"Share detailed usage", 1)) telemetry::setDetailed(true, "banner", usageExtras());
             if (button(no, L"No thanks")) telemetry::setDetailed(false, "banner", {});
             if (button(details, L"What's collected")) g_modal.kind = M_USAGE;
+        }
+        if (showUpdate) {
+            g_block = modalOpen || g_drag.kind != 0;
+            updateBar({12, G.H - 12 - 48 - (askUsage ? 58.f : 0.f), G.W - 24, 48}, ust);
         }
         drawTips();
         g_block = false;
@@ -4550,6 +4759,18 @@ static void handleReq(HWND hwnd, UiReq* r) {
         if (g_background) return;
         const std::wstring url = telemetry::privacyUrl();
         if (!url.empty()) ShellExecuteW(hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (req->kind == REQ_OPEN_URL) {
+        // Web pages only: a link that came in GitHub's answer must not be able to start anything else.
+        if (g_background) return;   // an automated run never opens a browser on the desktop
+        const wchar_t* url = req->name.c_str();
+        if (!_wcsnicmp(url, L"https://", 8) || !_wcsnicmp(url, L"http://", 7))
+            ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (req->kind == REQ_RESTART) {
+        // A new version is in place. This run closes, and once its settings are saved
+        // wWinMain starts the new one, which may come to the front as this one was.
+        g_restart = true;
+        AllowSetForegroundWindow(ASFW_ANY);
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
     } else if (req->kind == REQ_PANE_MENU) {
         if (g_background) return;   // an automated run never puts a menu on the desktop
         enum { CMD_GRAPHS = 1, CMD_HEAT, CMD_HIDE, CMD_RESET, CMD_SETTINGS, CMD_SHOW = 100 };
@@ -4819,6 +5040,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                                    L"-ArgumentList 1234;Remove-PSSession $s")
                    ? 0 : 1;
     }
+    // farsight.exe --selftest-update <file>: ask for the latest release once, as the
+    // daily check does, and write down what came back. No window; nothing is installed.
+    if (PWSTR arg = wcsstr(GetCommandLineW(), L"--selftest-update ")) {
+        std::wstring out = arg + 18;
+        while (!out.empty() && (out.back() == L' ' || out.back() == L'"')) out.pop_back();
+        if (!out.empty() && out.front() == L'"') out.erase(0, 1);
+        return writeUtf16(out, update::selftest()) ? 0 : 1;
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     initJob();
     prepareAgent();
@@ -4862,8 +5091,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         for (auto& t : loadHostList()) addHost(t, false);
         saveHosts();
     }
-    telemetry::init(appDir(), narrow(kVersion).c_str(),
-                    background || GetEnvironmentVariableW(L"FARSIGHT_PROBE", nullptr, 0) != 0);
+    const bool automated = background || GetEnvironmentVariableW(L"FARSIGHT_PROBE", nullptr, 0) != 0;
+    telemetry::init(appDir(), narrow(kVersion).c_str(), automated);
+    // Once a new version is in place, the window thread is asked to close (and the new one is started below).
+    update::init(settingsFile(), automated, g_demo, [] { post(new UiReq{REQ_RESTART}); });
+    g_updatedFrom = update::updatedFrom();
 
     if (background) {
         // Automated runs: come up behind everything and never take focus.
@@ -4889,6 +5121,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_quit = true;
     render.join();
     if (!g_demo) saveSettings(g_placement);
+    // A new version was put in place: start it, now that it will find this run's settings.
+    if (g_restart && !update::restart() && !g_background)
+        MessageBoxW(nullptr, L"The new version of Farsight is installed, but it did not start. Please start Farsight again.",
+                    L"Farsight", MB_ICONWARNING);
+    update::shutdown();
 
     std::vector<std::unique_ptr<Host>> hosts;
     {

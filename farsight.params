@@ -9,3 +9,13 @@ aptabase_key = A-US-3763940359
 
 # Where "Privacy details" in the Usage statistics dialog leads.
 privacy_url = https://github.com/FutureConfig/farsight#usage-statistics
+
+# Where Farsight asks whether there is a newer version of itself: the GitHub
+# API's record of this repository's latest release, which has to carry
+# farsight.exe and farsight.exe.sha256. Leave the value empty for a build that
+# never checks.
+update_url = https://api.github.com/repos/FutureConfig/farsight/releases/latest
+
+# Every release, for "All releases" in the Updates dialog. A version's own page
+# is <releases_url>/tag/v<version>.
+releases_url = https://github.com/FutureConfig/farsight/releases
