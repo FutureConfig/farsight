@@ -44,10 +44,10 @@ if "%1"=="dev" if not "%2"=="" set OUT=build\%2
 
 echo == viewer
 rc /nologo /fo build\farsight.res src\farsight.rc || exit /b 1
-cl %CFLAGS% src\app.cpp src\collector.cpp src\iotrace.cpp src\health.cpp src\telemetry.cpp src\update.cpp build\farsight.res /Fe:%OUT% ^
+cl %CFLAGS% src\app.cpp src\collector.cpp src\iotrace.cpp src\health.cpp src\telemetry.cpp src\update.cpp src\usage.cpp build\farsight.res /Fe:%OUT% ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO ntdll.lib dxgi.lib d3d11.lib d2d1.lib dwrite.lib dwmapi.lib dxguid.lib gdi32.lib user32.lib ^
   advapi32.lib iphlpapi.lib psapi.lib shell32.lib ole32.lib credui.lib crypt32.lib tdh.lib cfgmgr32.lib wevtapi.lib powrprof.lib ^
-  winhttp.lib bcrypt.lib version.lib || exit /b 1
+  winhttp.lib bcrypt.lib version.lib wtsapi32.lib || exit /b 1
 
 rem A release carries farsight.exe and this checksum. A copy of Farsight that updates
 rem itself downloads both and will not install a farsight.exe that does not match.

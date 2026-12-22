@@ -7,6 +7,7 @@
 #include "demo.h"
 #include "telemetry.h"
 #include "update.h"
+#include "usage.h"
 #include "version.h"
 
 #include <windowsx.h>
@@ -20,6 +21,7 @@
 #include <wincred.h>
 #include <wincrypt.h>
 #include <wrl/client.h>
+#include <wtsapi32.h>
 
 #include <cstdarg>
 #include <optional>
@@ -48,7 +50,7 @@ static struct {
     int ups = 0;          // left button releases since the last frame
     std::vector<Click> clicks;
     std::vector<int> keys;
-    std::wstring chars;   // typed text (WM_CHAR), plus 0x01 for Ctrl+A
+    std::wstring chars;   // typed text (WM_CHAR), plus 0x01, 0x03 and 0x06 for Ctrl+A, Ctrl+C and Ctrl+F
 } g_in;
 
 enum ReqKind { REQ_HOST_MENU = 1, REQ_PROC_MENU, REQ_ADD, REQ_REMOVE, REQ_COPY_SSH, REQ_COPY_WINRM, REQ_ELEVATE, REQ_PURGE,
@@ -63,6 +65,9 @@ struct UiReq {
     int pane = -1;          // pane menu: which pane was right-clicked,
     uint32_t shown = 0;     // which panes are on show (one bit each),
     int coresView = 0;      // and how the logical processors are drawn
+    usage::View from = usage::View::Count;   // process menu: the list it was opened from,
+    int sortedBy = -1;                       // and what that was sorted by
+    telemetry::Word asked = "settings";      // restart as administrator: where that was asked for
 };
 
 // Things the window thread (menus) or a click asks the UI to do to itself.
@@ -78,6 +83,11 @@ static std::atomic<int> g_cursor{0};   // what the pointer should look like: 0 a
 static bool g_background = false;      // automated run: the window stays behind everything and never grabs the mouse
 static void post(UiReq* r) {
     if (!PostMessageW(g_hwnd, WM_APP_REQ, 0, reinterpret_cast<LPARAM>(r))) delete r;
+}
+static void postElevate(telemetry::Word from) {
+    auto* q = new UiReq{REQ_ELEVATE};
+    q->asked = from;
+    post(q);
 }
 
 // ---------------------------------------------------------------- gfx ------
@@ -827,8 +837,10 @@ static bool graphProbe(const Host& h, const R& r, double window, double tRight, 
 }
 
 struct TipLine { uint32_t color; std::wstring s; float indent = 0; };
+static int g_tipsShown = 0;   // goes up with every tooltip a frame puts up
 static void tooltip(const R& bounds, float x, const std::vector<TipLine>& lines) {
     if (g_pass != 1) return;
+    g_tipsShown++;
     Dyn dyn;
     float w = 0;
     for (auto& l : lines) w = std::max(w, textW(F_SMALL, l.s));
@@ -853,6 +865,7 @@ struct FloatTip { R box; std::vector<TipLine> lines; };
 static std::vector<FloatTip> g_tips;
 static void floatTip(float x, float y, const std::vector<TipLine>& lines, bool above) {
     if (g_pass != 1 || lines.empty()) return;
+    g_tipsShown++;
     float w = 0;
     for (auto& l : lines) w = std::max(w, l.indent + textW(F_SMALL, l.s));
     w += 16;
@@ -1259,6 +1272,38 @@ constexpr int kLayoutVersion = 2;
 static float g_scroll[P_COUNT] = {}, g_scrollTarget[P_COUNT] = {};
 static void resetScroll() {
     for (int i = P_PROCS; i < P_COUNT; i++) g_scroll[i] = g_scrollTarget[i] = 0;
+}
+
+// For the usage statistics (usage.h): what a pane is showing, what was on show
+// in the last frame, and a choice made somewhere in the UI.
+static usage::View paneView(int pane) {
+    using V = usage::View;
+    static constexpr V views[P_COUNT] = {V::Machines, V::Cpu, V::Processors, V::Memory, V::Gpu, V::Disks,
+                                         V::Network, V::Processes, V::Files, V::Connections, V::Health};
+    return pane < 0 || pane >= P_COUNT ? V::Count : views[pane];
+}
+static usage::View viewOf(int pane) { return pane == P_CONNS && g_connMode == 1 ? usage::View::Listening : paneView(pane); }
+static usage::Look g_look;
+static double g_pointerMoved = -1e9;   // when the pointer last went from one place in the window to another
+static void choose(int& setting, int value, usage::Setting what, telemetry::Word from) {
+    if (setting == value) return;
+    setting = value;
+    usage::changed(what, value, from);
+}
+// After a pane has been drawn: it is on show, the pointer may be in it, and it may have rested there on something with details to read.
+static void noteUse(int pane, const R& r, bool details, double now) {
+    const usage::View v = viewOf(pane);
+    g_look.views |= 1u << static_cast<int>(v);
+    if (!hover(r)) return;
+    g_look.at = v;
+    static struct { float x, y; double since; bool counted; } rest = {-1e5f, -1e5f, 0, false};
+    if (fabsf(in.mx - rest.x) + fabsf(in.my - rest.y) > 12) {
+        rest = {in.mx, in.my, now, now - g_pointerMoved > 0.5};   // what turns up under a pointer lying still is not being read
+    } else if (details && !rest.counted && now - rest.since > 0.7) {
+        rest.counted = true;
+        g_look.lastInput = now;   // reading counts as using it, even while another program is in front
+        usage::read(v);
+    }
 }
 
 struct Node {
@@ -1683,13 +1728,17 @@ static void updateDrag(bool modalOpen) {
         kb.size = g_drag.a + g_drag.b - a;
         if (!n.vert && pinned(ka)) g_machinesW = ka.size;
         if (!n.vert && pinned(kb)) g_machinesW = kb.size;
-        if (!in.down) { g_drag.kind = 0; g_layoutRev++; }
+        if (!in.down) {
+            g_drag.kind = 0;
+            g_layoutRev++;
+            if (fabsf(a - g_drag.a) > 2) usage::did(usage::Did::ResizePane);
+        }
     } else if (g_drag.kind == 2) {
         if (!in.down) g_drag.kind = 0;
         else if (fabsf(in.mx - g_drag.px) + fabsf(in.my - g_drag.py) > 7) g_drag.kind = 3;
     } else if (g_drag.kind == 3 && !in.down) {
         const Drop d = dropTarget(g_drag.pane, g_drag.group, in.mx, in.my);
-        if (d.side >= 0) telemetry::used(telemetry::Use::PaneMoved);
+        if (d.side >= 0) usage::layoutChanged("moved", paneView(g_drag.pane));
         applyDrop(g_drag.pane, g_drag.group, d);
         g_drag.kind = 0;
     }
@@ -1712,7 +1761,6 @@ static void gaps(Node& n, int& cursor) {
             // From here on the children's sizes are their lengths in pixels, so the two
             // neighbours can trade length while the rest stay exactly as they are.
             for (auto& k : n.kids) k->size = std::max(1.f, n.vert ? k->r.h : k->r.w);
-            telemetry::used(telemetry::Use::PaneResized);
             g_drag.kind = 1;
             g_drag.node = &n;
             g_drag.index = i;
@@ -1867,7 +1915,9 @@ static struct {
     int purgeId = 0;             // clear standby memory: which machine, and what was on show when asked
     std::wstring purgeName;
     double purgeBytes = 0;
-    bool purgeCan = false;
+    bool purgeCan = false, purgeOther = false;   // it may be done there; it is not this PC
+    double openedAt = 0;         // adding a machine: since when, which commands were copied on the way,
+    bool sshCopied = false, winrmCopied = false, refused = false;   // and whether a name was turned down
 } g_modal;
 static std::atomic<int> g_copied{0};      // window thread -> UI: the clipboard now holds a setup command
 static std::atomic<int> g_askRemove{0};   // window thread -> UI: ask before removing this machine
@@ -1879,7 +1929,7 @@ static std::vector<std::wstring> wrapText(int font, const std::wstring& s, float
 static telemetry::Props usageExtras() {
     int remote = 0, ssh = 0, winrm = 0;
     for (auto& h : g_hosts) {
-        if (h->local) continue;
+        if (h->local || g_demo) continue;
         remote++;
         const Transport p = h->pref.load();
         ssh += p == Transport::Ssh;
@@ -1888,21 +1938,27 @@ static telemetry::Props usageExtras() {
     int hidden = 0;
     const uint32_t shown = g_root ? shownPanes() : ~0u;
     for (int p = P_CPU; p < P_COUNT; p++) hidden += !((shown >> p) & 1);
+    using usage::Setting;
     telemetry::Props p;
     p.b("demo", g_demo)
         .b("elevated", isElevated())
         .n("machines", remote)
+        .s("other_pcs", g_demo ? telemetry::Word("demo") : usage::howMany(remote))
         .n("machines_ssh_only", ssh)
         .n("machines_winrm_only", winrm)
-        .n("sample_hz", 1000 / kRates[g_rateIdx])
-        .n("window_s", kWindows[g_windowIdx])
+        .s("sample_rate", usage::word(Setting::SampleRate, g_rateIdx))
+        .s("time_window", usage::word(Setting::TimeWindow, g_windowIdx))
         .b("hdr_display", G.hdr)
-        .n("hdr_level", g_hdrLevel)
-        .s("processors_view", g_coresView == 1 ? "heat_map" : "graphs")
-        .n("health_chips", g_chipLevel)
-        .n("panes_hidden", hidden)
+        .s("hdr", usage::word(Setting::HdrLevel, g_hdrLevel))
+        .s("processors", usage::word(Setting::Processors, g_coresView))
+        .s("health_chips", usage::word(Setting::HealthChips, g_chipLevel))
         .b("custom_layout", g_root && layoutText(*g_root) != layoutText(*defaultLayout()))
-        .b("update_check", update::automatic());
+        .b("update_check", update::automatic())
+        .n("panes_hidden", hidden);
+    static constexpr telemetry::Word names[P_COUNT] = {"machines_hidden", "cpu_hidden", "processors_hidden", "memory_hidden", "gpu_hidden", "disks_hidden",
+                                                       "network_hidden", "processes_hidden", "files_hidden", "connections_hidden", "health_hidden"};
+    for (int k = P_CPU; k < P_COUNT; k++)
+        if (!((shown >> k) & 1)) p.b(names[k], true);
     return p;
 }
 
@@ -1912,6 +1968,8 @@ static void openAdd() {
     g_modal.via = 0;
     g_modal.error.clear();
     g_modal.copied = 0;
+    g_modal.openedAt = nowSec();
+    g_modal.sshCopied = g_modal.winrmCopied = g_modal.refused = false;
 }
 static void openRemove(const Host& h) {
     g_modal.kind = M_REMOVE;
@@ -2113,12 +2171,24 @@ static void updateBar(const R& bar, const update::Status& u) {
                 sub = L"Install update downloads it, checks it against the checksum published with it and restarts Farsight. "
                       L"Your machines and settings carry over.";
             }
-            if (btn(L"Not now")) g_updateHiddenAt = u.checkedAt;
+            if (btn(L"Not now")) {
+                g_updateHiddenAt = u.checkedAt;
+                usage::did(usage::Did::UpdateNotNow);
+            }
             if (!u.canInstall) {
-                if (btn(L"Download page", 1)) post(new UiReq{REQ_OPEN_URL, 0, 0, u.notesUrl});
+                if (btn(L"Download page", 1)) {
+                    post(new UiReq{REQ_OPEN_URL, 0, 0, u.notesUrl});
+                    usage::did(usage::Did::ReleasePage);
+                }
             } else {
-                if (btn(failed ? L"Release page" : L"What's new")) post(new UiReq{REQ_OPEN_URL, 0, 0, u.notesUrl});
-                if (btn(failed ? L"Try again" : L"Install update", 1)) update::install();
+                if (btn(failed ? L"Release page" : L"What's new")) {
+                    post(new UiReq{REQ_OPEN_URL, 0, 0, u.notesUrl});
+                    usage::did(failed ? usage::Did::ReleasePage : usage::Did::WhatsNew);
+                }
+                if (btn(failed ? L"Try again" : L"Install update", 1)) {
+                    update::install();
+                    usage::did(usage::Did::InstallUpdate);
+                }
             }
             break;
         }
@@ -2135,7 +2205,10 @@ static void updateBar(const R& bar, const update::Status& u) {
         default: {   // the first run after an update
             title = L"Farsight is now " + u.current + L".";
             sub = L"Updated from " + g_updatedFrom + L". Your machines, settings and sign-ins carried over.";
-            if (btn(L"What's new")) post(new UiReq{REQ_OPEN_URL, 0, 0, update::notesUrl(u.current)});
+            if (btn(L"What's new")) {
+                post(new UiReq{REQ_OPEN_URL, 0, 0, update::notesUrl(u.current)});
+                usage::did(usage::Did::WhatsNew);
+            }
             if (btn(L"OK", 1)) g_updatedFrom.clear();
             break;
         }
@@ -2198,7 +2271,9 @@ static void modal(double now) {
         R cancel{ok.x - 10 - 116, ok.y, 116, 36};
         bool yes = button(ok, can ? L"Clear" : L"Restart as administrator", 1) || (enter && can);
         bool no = button(cancel, L"Cancel") || esc;
-        if (yes) post(new UiReq{can ? REQ_PURGE : REQ_ELEVATE, g_modal.purgeId});
+        if (yes && can) post(new UiReq{REQ_PURGE, g_modal.purgeId});
+        else if (yes) postElevate("standby");
+        else if (no) usage::standbyCleared(can ? telemetry::Word("cancelled") : telemetry::Word("needs_admin"), g_modal.purgeOther);
         if (yes || no) g_modal.kind = M_NONE;
         return;
     }
@@ -2226,22 +2301,28 @@ static void modal(double now) {
             return v;
         };
         section(L"DISPLAY");
+        using usage::Setting;
         if (int v = choice(L"Time window", {L"30 s", L"1 min", L"5 min"}, g_windowIdx, L"how much history the graphs show"); v >= 0)
-            g_windowIdx = v;
+            choose(g_windowIdx, v, Setting::TimeWindow, "settings");
         if (int v = choice(L"Sample rate", {L"2 Hz", L"5 Hz", L"10 Hz", L"20 Hz"}, g_rateIdx, L"readings a second, on every machine"); v >= 0) {
-            g_rateIdx = v;
+            choose(g_rateIdx, v, Setting::SampleRate, "settings");
             g_intervalMs = kRates[v];
         }
         if (int v = choice(L"HDR intensity", {L"Off", L"Subtle", L"Vivid", L"Max"}, g_hdrLevel,
                            G.hdr ? L"how far colours go above SDR white" : L"this display is in SDR mode");
             v >= 0) {
-            g_hdrLevel = v;
+            choose(g_hdrLevel, v, Setting::HdrLevel, "settings");
             applyTheme();
         }
-        if (int v = choice(L"Processors", {L"Graphs", L"Heat map"}, g_coresView, L"or right-click that pane"); v >= 0) g_coresView = v;
+        if (int v = choice(L"Processors", {L"Graphs", L"Heat map"}, g_coresView, L"or right-click that pane"); v >= 0)
+            choose(g_coresView, v, Setting::Processors, "settings");
         if (int v = choice(L"Health chips", {L"Off", L"Warnings", L"Notes too"}, g_chipLevel, L"flags on the pane concerned"); v >= 0)
-            g_chipLevel = v;
-        if (int v = choice(L"Frame time", {L"Hidden", L"Shown"}, g_showStats ? 1 : 0, L"also F3"); v >= 0) g_showStats = v == 1;
+            choose(g_chipLevel, v, Setting::HealthChips, "settings");
+        if (int v = choice(L"Frame time", {L"Hidden", L"Shown"}, g_showStats ? 1 : 0, L"also F3"); v >= 0) {
+            int shown = g_showStats ? 1 : 0;
+            choose(shown, v, Setting::FrameTime, "settings");
+            g_showStats = shown == 1;
+        }
 
         y += 6;
         section(L"PANES");
@@ -2271,10 +2352,13 @@ static void modal(double now) {
         {
             float bx = x0;
             if (!isElevated()) {
-                if (button({bx, y, 220, 32}, L"Restart as administrator")) post(new UiReq{REQ_ELEVATE});
+                if (button({bx, y, 220, 32}, L"Restart as administrator")) postElevate("settings");
                 bx += 230;
             }
-            if (button({bx, y, 170, 32}, L"Open settings folder")) post(new UiReq{REQ_OPEN_FOLDER});
+            if (button({bx, y, 170, 32}, L"Open settings folder")) {
+                post(new UiReq{REQ_OPEN_FOLDER});
+                usage::did(usage::Did::SettingsFolder);
+            }
             y += 40;
             text(x0, y, F_SMALL, col(pal::dim),
                  isElevated() ? L"Running as administrator: files, per-program network traffic and drive health are shown for this PC."
@@ -2289,9 +2373,15 @@ static void modal(double now) {
         const bool openUpdates = button(updates, L"Updates", up == update::Phase::Available || up == update::Phase::Failed ? 1 : 0);
         const bool openUsage = button(usage, L"Usage statistics");
         const bool close = button(done, L"Done", 1) || enter || esc;
-        if (openUsage) g_modal.kind = M_USAGE;
-        else if (openUpdates) g_modal.kind = M_UPDATES;
-        else if (close) g_modal.kind = M_NONE;
+        if (openUsage) {
+            g_modal.kind = M_USAGE;
+            usage::did(usage::Did::UsageDialog);
+        } else if (openUpdates) {
+            g_modal.kind = M_UPDATES;
+            usage::did(usage::Did::UpdatesDialog);
+        } else if (close) {
+            g_modal.kind = M_NONE;
+        }
         return;
     }
 
@@ -2325,8 +2415,11 @@ static void modal(double now) {
             y += 12;
             text(x0, y + 6, F_BOLD, col(pal::text), L"Check for updates");
             float endX = 0;
-            if (int v = segmentedAt(x0 + w - 104, y, {L"Off", L"On"}, update::automatic() ? 1 : 0, endX); v >= 0)
+            if (int v = segmentedAt(x0 + w - 104, y, {L"Off", L"On"}, update::automatic() ? 1 : 0, endX); v >= 0) {
+                int check = update::automatic() ? 1 : 0;
+                choose(check, v, usage::Setting::UpdateCheck, "updates_dialog");
                 update::setAutomatic(v == 1);
+            }
             y += 38;
             note(L"Installing downloads farsight.exe from the release, checks it against the SHA-256 checksum published with "
                  L"it, puts it in place of this copy and restarts Farsight. Machines, settings and sign-ins carry over.",
@@ -2340,14 +2433,21 @@ static void modal(double now) {
         R done{box.r() - 28 - 110, box.b() - 24 - 36, 110, 36};
         float bx = x0;
         if (on) {
-            if (button({bx, done.y, 130, 36}, L"Check now") && !busy) update::check();
+            if (button({bx, done.y, 130, 36}, L"Check now") && !busy) {
+                update::check();
+                usage::did(usage::Did::CheckForUpdates);
+            }
             bx += 140;
         }
         const std::wstring all = update::releasesUrl();
-        if (!all.empty() && button({bx, done.y, 130, 36}, L"All releases")) post(new UiReq{REQ_OPEN_URL, 0, 0, all});
+        if (!all.empty() && button({bx, done.y, 130, 36}, L"All releases")) {
+            post(new UiReq{REQ_OPEN_URL, 0, 0, all});
+            usage::did(usage::Did::AllReleases);
+        }
         const bool offer = (u.phase == Phase::Available || u.phase == Phase::Failed) && u.canInstall;
         if (offer && button({done.x - 10 - 150, done.y, 150, 36}, u.phase == Phase::Failed ? L"Try again" : L"Install update", 1)) {
             update::install();
+            usage::did(usage::Did::InstallUpdate);
             g_updateHiddenAt = -1;   // the bar along the bottom shows how it goes, even after "Not now"
             g_modal.kind = M_NONE;
         }
@@ -2358,7 +2458,7 @@ static void modal(double now) {
     if (g_modal.kind == M_USAGE) {
         // What Farsight reports about its own use, and the switches for it.
         const bool can = telemetry::available();
-        const float bh = can ? 410.f : 190.f;
+        const float bh = can ? 428.f : 190.f;
         R box{(G.W - 620) * 0.5f, std::max(12.f, (G.H - bh) * 0.5f), 620, bh};
         rfill(box, 14, col(0x0F131B));
         rstroke(box, 14, col(0x2A3550));
@@ -2394,19 +2494,26 @@ static void modal(double now) {
             y += 12;
             if (int v = toggle(L"Share detailed usage", telemetry::detailed()); v >= 0)
                 telemetry::setDetailed(v == 1, "settings", usageExtras());
-            note(L"Off unless you turn it on. Adds which features get used, how many machines you watch and whether "
-                 L"they connect over SSH or WinRM, your display settings, and this PC's processor count, memory and "
-                 L"screen size.",
+            note(L"Off unless you turn it on. Adds what you use Farsight for: the views you look at and for how long, what "
+                 L"you sort by, the settings and layout you choose, how many machines you watch and why one could not be "
+                 L"reached, and whether ending a process or clearing memory worked. Also this PC's processor count, "
+                 L"memory and screen size.",
                  col(pal::dim));
             y += 4;
-            note(L"Never sent: the name or address of any machine, user names, processes, files, or anything you type.",
+            note(L"Never sent: the name or address of any machine, user names, processes, files, readings, or anything you type.",
                  col(pal::text));
         }
         R done{box.r() - 28 - 110, box.b() - 24 - 36, 110, 36};
         if (can) {
-            if (button({x0, done.y, 196, 36}, L"See what has been sent")) post(new UiReq{REQ_OPEN_USAGE_LOG});
+            if (button({x0, done.y, 196, 36}, L"See what has been sent")) {
+                post(new UiReq{REQ_OPEN_USAGE_LOG});
+                usage::did(usage::Did::SentLog);
+            }
             static const bool hasPrivacy = !telemetry::privacyUrl().empty();
-            if (hasPrivacy && button({x0 + 206, done.y, 150, 36}, L"Privacy details")) post(new UiReq{REQ_OPEN_PRIVACY});
+            if (hasPrivacy && button({x0 + 206, done.y, 150, 36}, L"Privacy details")) {
+                post(new UiReq{REQ_OPEN_PRIVACY});
+                usage::did(usage::Did::PrivacyDetails);
+            }
         }
         if (button(done, L"Done", 1) || enter || esc) g_modal.kind = M_NONE;
         return;
@@ -2445,6 +2552,8 @@ static void modal(double now) {
     if (int c = g_copied.exchange(0)) {
         g_modal.copied = c;
         g_modal.copiedAt = now;
+        if (c == 1) g_modal.sshCopied = true;
+        if (c == 2) g_modal.winrmCopied = true;
     }
     if (g_modal.copied && now - g_modal.copiedAt < 10.0)
         text(x0, y + 374, F_SMALL, g_modal.copied > 0 ? acc(pal::ok, 1.f) : acc(pal::bad, 1.f),
@@ -2456,7 +2565,11 @@ static void modal(double now) {
     R cancel{ok.x - 10 - 110, ok.y, 110, 36};
     bool add = button(ok, L"Add machine", 1) || enter;
     bool no = button(cancel, L"Cancel") || esc;
-    if (no) { g_modal.kind = M_NONE; return; }
+    auto close = [&](telemetry::Word result, int connectUsing) {
+        usage::addDialogClosed(result, connectUsing, g_modal.sshCopied, g_modal.winrmCopied, g_modal.refused, (now - g_modal.openedAt) / 60);
+        g_modal.kind = M_NONE;
+    };
+    if (no) return close("cancelled", g_modal.via);
     if (!add) return;
 
     std::wstring t = g_modal.name.text;
@@ -2469,16 +2582,16 @@ static void modal(double now) {
     int port = 0;
     if (t.empty() || !parseSpec(spec, pref, target, port)) {
         g_modal.error = L"Enter a machine name, an IP address, or user@name. Add :port for a non-standard port.";
+        g_modal.refused = true;
         return;
     }
     for (auto& h : g_hosts)
         if (!h->local && h->port == port && _wcsicmp(h->target.c_str(), target.c_str()) == 0) {
             g_sel = h->id;   // already in the list: just show it
-            g_modal.kind = M_NONE;
-            return;
+            return close("already_listed", static_cast<int>(pref));
         }
     post(new UiReq{REQ_ADD, 0, 0, spec});
-    g_modal.kind = M_NONE;
+    close("added", static_cast<int>(pref));
 }
 
 // ------------------------------------------------------------- sidebar ----
@@ -2595,6 +2708,7 @@ static void machinesPane(const R& r, double now, float dt) {
             post(new UiReq{REQ_HOST_MENU, h.id, 0, {}, h.name, h.local, h.pref.load(), h.computer()});
         }
         if (hover(list) && clicked(card)) {
+            if (g_sel != h.id) usage::did(usage::Did::SwitchMachine);
             g_sel = h.id;
             resetScroll();
         }
@@ -2635,7 +2749,7 @@ static void header(Host& h, double now) {
         text(chip.x + w * 0.5f, chip.y + 4, F_SMALL, col(hov ? pal::text : pal::dim), s, 1);
         if (clicked(chip)) {
             g_modal.kind = M_SETTINGS;
-            telemetry::used(telemetry::Use::Settings);
+            usage::did(usage::Did::Settings);
         }
         xr = chip.x - 10;
     }
@@ -2649,18 +2763,18 @@ static void header(Host& h, double now) {
         rstroke(chip, 7, G.hdr ? acc(pal::vram, 0.35f, 0.4f) : col(pal::border));
         text(chip.x + w * 0.5f, chip.y + 4, F_SMALL, G.hdr ? acc(pal::vram, 1.f, 0.5f) : col(pal::faint), s, 1);
         if (G.hdr && clicked(chip)) {
-            g_hdrLevel = (g_hdrLevel + 1) % 4;
+            choose(g_hdrLevel, (g_hdrLevel + 1) % 4, usage::Setting::HdrLevel, "header");
             applyTheme();
         }
         xr = chip.x - 18;
     }
     int r = segmented(xr, 12, roomy ? L"Rate" : L"", {L"2 Hz", L"5 Hz", L"10 Hz", L"20 Hz"}, g_rateIdx);
     if (r >= 0) {
-        g_rateIdx = r;
+        choose(g_rateIdx, r, usage::Setting::SampleRate, "header");
         g_intervalMs = kRates[r];
     }
     int w = segmented(xr, 12, roomy ? L"Window" : L"", {L"30 s", L"1 min", L"5 min"}, g_windowIdx);
-    if (w >= 0) g_windowIdx = w;
+    if (w >= 0) choose(g_windowIdx, w, usage::Setting::TimeWindow, "header");
 
     text(x0, 12, F_HEAD, col(pal::text), fit(F_HEAD, h.name.empty() ? h.target : h.name, std::max(40.f, xr - x0)));
     float full = G.W - x0 - 18;
@@ -2711,7 +2825,10 @@ static size_t tableScroll(int pane, const R& body, size_t count, float rowH, flo
     float& scroll = g_scroll[pane];
     float& target = g_scrollTarget[pane];
     if (g_pass == 1) {
-        if (hover(body) && in.wheel != 0) target -= in.wheel / 120.f * rowH * 3;
+        if (hover(body) && in.wheel != 0) {
+            target -= in.wheel / 120.f * rowH * 3;
+            usage::scrolled(viewOf(pane));
+        }
         target = std::clamp(target, 0.f, maxScroll);
         scroll += (target - scroll) * (1.f - expf(-dt * 22.f));
         if (fabsf(target - scroll) < 0.3f) scroll = target;
@@ -2746,7 +2863,7 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
                 line(F_SMALL, pal::dim, L"Windows shows which files are in use, and each program's");
                 line(F_SMALL, pal::dim, L"network traffic, only to a program running as administrator.");
                 y += 12;
-                if (button({cx - 110, y, 220, 34}, L"Restart as administrator", 1)) post(new UiReq{REQ_ELEVATE});
+                if (button({cx - 110, y, 220, 34}, L"Restart as administrator", 1)) postElevate("files");
             } else {
                 line(F_SMALL, pal::dim, L"Windows shows which files are in use, and each program's");
                 line(F_SMALL, pal::dim, L"network traffic, only to an administrator. The account Farsight");
@@ -2782,6 +2899,7 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
         else if (g_fileDesc == usual) g_fileDesc = !usual;
         else { g_fileSort = -1; g_fileDesc = true; }
         g_scrollTarget[P_FILES] = 0;
+        usage::sorted(usage::View::Files);
     };
     heading(0, L"File", x0, fileW, false);
     heading(1, L"Process", xProc, procW, false);
@@ -3029,7 +3147,10 @@ static R healthChip(Host& h, const R& g, int group, int index = -1, float maxFra
     rstroke(chip, 6, acc(c, strong ? 0.85f : 0.5f, 0.2f));
     rfill({chip.x + 7, chip.y + 6, 7, 7}, 3.5f, acc(c, 1.f, 0.3f));
     text(chip.x + 19, chip.y + 1, F_SMALL, col(pal::text, 0.95f), shown);
-    if (clicked(chip)) pushCmd(C_SHOW_HEALTH);
+    if (clicked(chip)) {
+        pushCmd(C_SHOW_HEALTH);
+        usage::did(usage::Did::HealthChip);
+    }
     return chip;
 }
 
@@ -3072,6 +3193,7 @@ static void listPane(Node& n, Host& h, float dt) {
         if (!on && clicked(hit)) {
             n.active = i;
             g_layoutRev++;
+            usage::opened(viewOf(pane));
         }
         if (badge) {
             const uint32_t c = h.healthWorst >= proto::HL_BAD ? pal::bad : pal::warn;
@@ -3094,9 +3216,6 @@ static void listPane(Node& n, Host& h, float dt) {
 
     float hy = r.y + 38;
     if (r.h < 80) return;
-    if (cur == P_FILES) telemetry::used(telemetry::Use::FilesView);
-    else if (cur == P_HEALTH) telemetry::used(telemetry::Use::HealthView);
-    else if (cur == P_CONNS) telemetry::used(telemetry::Use::ConnectionsView);
     if (cur == P_FILES) filesView(h, r, hy, dt);
     else if (cur == P_HEALTH) healthView(h, r, hy, dt);
     else if (cur == P_CONNS) connsView(h, r, hy, dt);
@@ -3185,6 +3304,7 @@ static void procsView(Host& h, const R& r, float hy, float dt) {
         if (clicked(hc)) {
             if (g_sortCol == i) g_sortDesc = !g_sortDesc;
             else { g_sortCol = i; g_sortDesc = i != 0; }
+            usage::sorted(usage::View::Processes);
         }
     }
     fill({r.x + 12, hy + 23, r.w - 24, 1}, col(pal::border));
@@ -3259,8 +3379,12 @@ static void procsView(Host& h, const R& r, float hy, float dt) {
         if (w[K_IO] > 0 && p.io >= 1024.f) text(right(K_IO) - 8, y + 3, F_BODY, col(pal::text, 0.85f), rateStr(p.io), 2);
         if (w[K_NET] > 0 && p.net >= 1024.f) text(right(K_NET) - 8, y + 3, F_BODY, col(pal::text, 0.85f), rateStr(p.net), 2);
 
-        if (hov && clicked(row, 1))
-            post(new UiReq{REQ_PROC_MENU, h.id, p.pid, p.name, h.name, h.local});
+        if (hov && clicked(row, 1)) {
+            auto* q = new UiReq{REQ_PROC_MENU, h.id, p.pid, p.name, h.name, h.local};
+            q->from = usage::View::Processes;
+            q->sortedBy = g_sortCol;
+            post(q);
+        }
         if (hov && g_pass == 1) {
             const double t = nowSec();
             if (rest.host != h.id || rest.pid != p.pid) { rest.host = h.id; rest.pid = p.pid; rest.since = t; }
@@ -3439,6 +3563,7 @@ static void connsView(Host& h, const R& r, float hy, float dt) {
             if (!on && clicked(pill)) {
                 g_connMode = i;
                 g_scroll[P_CONNS] = g_scrollTarget[P_CONNS] = 0;
+                usage::opened(viewOf(P_CONNS));
             }
             px += pw + 6;
         }
@@ -3488,6 +3613,7 @@ static void connsView(Host& h, const R& r, float hy, float dt) {
         else if (g_connDesc[mode] == usual) g_connDesc[mode] = !usual;
         else { g_connSort[mode] = -1; g_connDesc[mode] = mode == 0; }
         g_scrollTarget[P_CONNS] = 0;
+        usage::sorted(viewOf(P_CONNS));
     }
     fill({r.x + 12, hy + 23, r.w - 24, 1}, col(pal::border));
 
@@ -3540,7 +3666,12 @@ static void connsView(Host& h, const R& r, float hy, float dt) {
             }
         }
 
-        if (hov && clicked(line, 1)) post(new UiReq{REQ_PROC_MENU, h.id, row.pid, row.proc, h.name, h.local});
+        if (hov && clicked(line, 1)) {
+            auto* q = new UiReq{REQ_PROC_MENU, h.id, row.pid, row.proc, h.name, h.local};
+            q->from = viewOf(P_CONNS);
+            q->sortedBy = g_connSort[mode];
+            post(q);
+        }
         if (hov && g_pass == 1) {
             std::vector<TipLine> lines = {{pal::text, row.proc + fmt(L"   \x00B7   PID %u", row.pid)}};
             if (mode == 0) {
@@ -3626,7 +3757,6 @@ static void coresPane(const PaneCtx& c, const R& r) {
     R hm = panel(r, L"LOGICAL PROCESSORS", pal::cpu, L"", L"",
                  fmt(L"%u cores   \x00B7   %u threads   \x00B7   busiest %.0f%%", h.cores, h.logical, peak));
     paneGrip(P_CORES, r);
-    if (g_coresView == 1) telemetry::used(telemetry::Use::HeatMap);
     if (g_coresView == 1) coreHeat(h, hm, c.window, c.tR);
     else coreTiles(h, hm, c.window, c.tR, c.f.cores);
 }
@@ -3670,7 +3800,7 @@ static void memoryPane(const PaneCtx& c, const R& r) {
             std::wstring status;
             uint32_t statusColor = pal::dim;
             if (age < 20.0) {
-                if (h.purgeFreed >= std::max<uint64_t>(h.purgeFrom / 4, 16ull << 20)) {
+                if (h.purgeWorked()) {
                     status = L"Cleared " + bytesStr(double(h.purgeFreed));
                     statusColor = pal::ok;
                 } else if (age < 8.0) {
@@ -3723,6 +3853,7 @@ static void memoryPane(const PaneCtx& c, const R& r) {
                 g_modal.purgeName = h.name.empty() ? h.target : h.name;
                 g_modal.purgeBytes = double(h.memStandby);
                 g_modal.purgeCan = h.canPurge;
+                g_modal.purgeOther = !h.local;
             }
             if (g_pass == 1 && hover(strip) && !hover(slot)) {
                 std::vector<TipLine> tip;
@@ -3927,6 +4058,7 @@ static void paneMenu(int pane, const R& r) {
     q->shown = shownPanes();
     q->coresView = g_coresView;
     post(q);
+    usage::did(usage::Did::PaneMenu);
 }
 
 // ---------------------------------------------------------------- frame ----
@@ -3965,9 +4097,10 @@ static void drawFrame(double now, float dt) {
                     if (arg > P_MACHINES && arg < P_COUNT) {
                         if (leafOf(arg)) {
                             hidePane(arg);
-                            telemetry::used(telemetry::Use::PaneHidden);
+                            usage::layoutChanged("hidden", paneView(arg));
                         } else {
                             showPane(arg);
+                            usage::layoutChanged("shown", paneView(arg));
                         }
                     }
                     break;
@@ -3975,16 +4108,17 @@ static void drawFrame(double now, float dt) {
                     g_root = defaultLayout();
                     g_machinesW = 252;
                     g_layoutRev++;
-                    telemetry::used(telemetry::Use::LayoutReset);
+                    usage::layoutChanged("reset", usage::View::Count);
                     break;
-                case C_CORES_VIEW: g_coresView = arg ? 1 : 0; break;
+                case C_CORES_VIEW: choose(g_coresView, arg ? 1 : 0, usage::Setting::Processors, "pane_menu"); break;
                 case C_SETTINGS:
                     if (g_modal.kind == M_NONE) {
                         g_modal.kind = M_SETTINGS;
-                        telemetry::used(telemetry::Use::Settings);
+                        usage::did(usage::Did::Settings);
                     }
                     break;
                 case C_SHOW_HEALTH: {
+                    if (!((g_look.views >> static_cast<int>(usage::View::Health)) & 1)) usage::opened(usage::View::Health);
                     if (!leafOf(P_HEALTH)) showPane(P_HEALTH);
                     if (Node* l = leafOf(P_HEALTH))
                         l->active = static_cast<int>(std::find(l->panes.begin(), l->panes.end(), static_cast<int>(P_HEALTH)) - l->panes.begin());
@@ -4015,13 +4149,33 @@ static void drawFrame(double now, float dt) {
             if (sel && !sel->local) openRemove(*sel);
             continue;
         }
-        if (k == VK_DOWN || k == VK_TAB) selIdx = (selIdx + 1) % n;
-        else if (k == VK_UP) selIdx = (selIdx + n - 1) % n;
-        else if (k == VK_F3) { g_showStats = !g_showStats; continue; }
-        else continue;
+        if (k == VK_DOWN || k == VK_TAB) {
+            selIdx = (selIdx + 1) % n;
+        } else if (k == VK_UP) {
+            selIdx = (selIdx + n - 1) % n;
+        } else if (k == VK_F3) {
+            g_showStats = !g_showStats;
+            usage::changed(usage::Setting::FrameTime, g_showStats, "keyboard");
+            continue;
+        } else {
+            continue;
+        }
+        if (n > 1) usage::did(usage::Did::SwitchMachineByKey);
         sel = g_hosts[selIdx].get();
         g_sel = sel->id;
         resetScroll();
+    }
+
+    if (!modalOpen && !in.chars.empty()) {
+        // Nothing here takes typed text. That someone tried is worth knowing (never what they typed): once for each go at it.
+        static double typedAt = -1e9;
+        bool typed = false;
+        for (wchar_t ch : in.chars) {
+            if (ch == 3) usage::did(usage::Did::TriedCopy);
+            else if (ch == 6) usage::did(usage::Did::TriedFind);
+            else if (ch > 32) typed = true;
+        }
+        if (typed && now - std::exchange(typedAt, now) > 3) usage::did(usage::Did::TriedTyping);
     }
 
     // Place the panes. A drag in progress is followed first, so the frame shows where things are now.
@@ -4066,10 +4220,22 @@ static void drawFrame(double now, float dt) {
     static uint64_t lastSig = 0;
     if (sig != lastSig) { lastSig = sig; g_dirty = std::max(g_dirty, 1); }
     bool moved = in.mx != g_lastMx || in.my != g_lastMy;
+    if (moved && g_lastMx > -1e4f && in.mx > -1e4f) g_pointerMoved = now;
     g_lastMx = in.mx; g_lastMy = in.my;
     // Input can change state during the dynamic pass, after the static layer
     // was painted, so repaint on the following frame as well.
     if (moved || !in.clicks.empty() || !in.keys.empty() || !in.chars.empty() || in.wheel != 0) g_dirty = 2;
+
+    // For the usage statistics: what this frame shows, and whether anybody is using it.
+    if (!in.clicks.empty() || !in.keys.empty() || !in.chars.empty() || in.wheel != 0 || (g_pointerMoved == now && g_look.front))
+        g_look.lastInput = now;
+    g_look.views = 0;
+    if (modalOpen) g_look.at = usage::View::Count;
+    g_look.machine = sel ? sel->id : 0;
+    g_look.otherPc = sel && !sel->local;
+    g_look.filesBlocked = sel && sel->haveHello ? sel->ioTrace : 0;
+    const int sortedBy[4] = {g_sortCol, g_fileSort, g_connSort[0], g_connSort[1]};
+    std::copy(sortedBy, sortedBy + 4, g_look.sortedBy);
 
     int cursor = 0;
     auto ui = [&] {
@@ -4086,7 +4252,7 @@ static void drawFrame(double now, float dt) {
             for (Node* l : leaves) {
                 const R& r = l->r;
                 if (r.w < 60 || r.h < 40) continue;
-                const int pane = l->panes[l->active];
+                const int pane = l->panes[l->active], tips = g_tipsShown;
                 if (pane == P_MACHINES) machinesPane(r, now, dt);
                 else if (!sel) continue;
                 else if (isList(pane)) listPane(*l, *sel, dt);
@@ -4098,6 +4264,10 @@ static void drawFrame(double now, float dt) {
                 else if (pane == P_DISK) diskPane(*ctx, r);
                 else if (pane == P_NET) netPane(*ctx, r);
                 paneMenu(pane, r);
+                if (g_pass != 1 || (!ctx && !isList(pane) && pane != P_MACHINES)) continue;
+                noteUse(pane, r, g_tipsShown != tips, now);
+                // A click that is still here did nothing, unless it takes hold of a heading or only brought the window to the front.
+                if (!in.clicks.empty() && g_drag.kind == 0 && g_look.front && clicked(r)) usage::deadClick(viewOf(pane));
             }
             g_block = modalOpen;
             gaps(*g_root, cursor);
@@ -4137,10 +4307,14 @@ static void drawFrame(double now, float dt) {
             const R no{details.x - 8 - 100, bar.y + 8, 100, 32};
             const R yes{no.x - 8 - 186, bar.y + 8, 186, 32};
             const float tw = yes.x - 14 - (bar.x + 16);
-            text(bar.x + 16, bar.y + 6, F_BOLD, col(pal::text), fit(F_BOLD, L"Share detailed usage to help improve Farsight?", tw));
+            const std::wstring what = L"Adds to the anonymous install count: the views you use and for how long, what you change, "
+                                      L"whether connecting works. Never machine names, addresses, processes or files.";
+            text(bar.x + 16, bar.y + 6, F_BOLD, col(pal::text),
+                 fit(F_BOLD, telemetry::askAgain() ? L"Detailed usage now covers more than when you agreed to it. Still OK?"
+                                                   : L"Share how you use Farsight, to help improve it?", tw));
             text(bar.x + 16, bar.y + 26, F_SMALL, col(pal::dim),
-                 fit(F_SMALL, L"Installs are already counted anonymously (version and Windows version only). This adds which "
-                              L"features you use. Never machine names, addresses, processes or files.", tw));
+                 textW(F_SMALL, what) <= tw ? what
+                                            : fit(F_SMALL, L"Views, settings, whether connecting works. Never names, addresses, processes or files.", tw));
             if (button(yes, L"Share detailed usage", 1)) telemetry::setDetailed(true, "banner", usageExtras());
             if (button(no, L"No thanks")) telemetry::setDetailed(false, "banner", {});
             if (button(details, L"What's collected")) g_modal.kind = M_USAGE;
@@ -4277,45 +4451,99 @@ static void probe(const wchar_t* path) {
     }
 }
 
-// Usage statistics, from the render thread so they see the UI's own state: the
-// start-up event once the display has been looked at, then a check every minute
-// for the daily ping and the daily summary. Also runs while the window is minimised.
+// ----------------------------------------------------- usage statistics ----
+// Can anybody see the window? Not while it is minimised, on another virtual desktop
+// or behind other windows, nor while the PC is locked or its screen is off.
+static std::atomic<bool> g_locked{false}, g_screenOff{false};   // the window thread's to say
+static bool inView() {
+    if (IsIconic(g_hwnd) || g_locked || g_screenOff) return false;
+    if (g_background) return true;   // an automated run sits behind everything on purpose
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(g_hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+    RECT rc;
+    if (!GetWindowRect(g_hwnd, &rc)) return false;
+    for (int i = 0; i < 9; i++) {
+        const HWND w = WindowFromPoint({rc.left + (rc.right - rc.left) * (1 + i % 3 * 2) / 6, rc.top + (rc.bottom - rc.top) * (1 + i / 3 * 2) / 6});
+        if (w && GetAncestor(w, GA_ROOT) == g_hwnd) return true;
+    }
+    return false;
+}
+
+// What came of ending a process or clearing standby memory, once that shows in
+// the machine's own numbers. closing: Farsight is about to, so now or never.
+static void followUp(double now, bool closing) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto& h : g_hosts) {
+        const bool online = h->state == HostState::Online, late = now - h->purgeAt.load() > 20;
+        if (!h->purgeTold && (h->purgeWorked() || late || closing)) {
+            h->purgeTold = true;
+            usage::standbyCleared(h->purgeWorked()  ? telemetry::Word("cleared")
+                                  : late && online ? telemetry::Word("no_change")
+                                                   : telemetry::Word("unknown"), !h->local);
+        }
+        std::erase_if(h->endings, [&](const Host::Ending& e) {
+            const bool listed = std::any_of(h->procs.begin(), h->procs.end(), [&](const auto& p) { return p.pid == e.pid; });
+            const bool fresh = h->procSeq > e.seq + 1;   // a list made since, not one that was already on its way
+            const bool ended = fresh && !listed, waited = now - e.at > 30;
+            if (!ended && !waited && !closing) return false;
+            usage::processEnded(ended                      ? telemetry::Word("ended")
+                                : waited && fresh && online ? telemetry::Word("still_running")
+                                                            : telemetry::Word("unknown"), e.from, e.sortedBy, !h->local);
+            return true;
+        });
+    }
+}
+
+// From the render thread, so it sees the UI's own state: the start-up event once
+// the display has been looked at, then what is on show a few times a second and
+// the daily ping every minute. Also runs while the window is minimised.
 static void usageTick(double now, double start) {
     static bool launched = false;
-    static double next = 0;
+    static double nextLook = 0, nextFollow = 0, nextCount = 0, nextPing = 0;
     if (!telemetry::available()) return;
     if (!launched) {
         if (now - start < 2.0) return;
         launched = true;
-        next = now + 60;
-        std::lock_guard<std::mutex> lk(g_mu);
-        telemetry::launched(g_demo ? "demo" : "normal", usageExtras());
-        return;
-    }
-    if (now < next) return;
-    next = now + 60;
-    int remote = 0, online = 0, ssh = 0, winrm = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& h : g_hosts) {
-            if (h->local) continue;
-            remote++;
-            if (h->state != HostState::Online) continue;
-            online++;
-            const Transport via = h->active.load();
-            ssh += via == Transport::Ssh;
-            winrm += via == Transport::WinRm;
+        nextPing = now + 60;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            telemetry::launched(g_demo ? telemetry::Word("demo") : telemetry::Word("normal"), usageExtras(), !g_updatedFrom.empty());
         }
+        usage::start(g_demo, isElevated());
     }
-    if (g_demo) ssh = winrm = 0;   // the invented machines connect over nothing
-    if (ssh) telemetry::used(telemetry::Use::SshSession);
-    if (winrm) telemetry::used(telemetry::Use::WinRmSession);
-    telemetry::tick(telemetry::Props()
-                        .b("demo", g_demo)
-                        .n("machines", remote)
-                        .n("machines_online", online)
-                        .n("ssh_sessions", ssh)
-                        .n("winrm_sessions", winrm));
+    if (now >= nextLook) {
+        nextLook = now + 0.25;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        g_look.front = g_background || pid == GetCurrentProcessId();   // its menus and message boxes included
+        g_look.visible = inView();
+        usage::look(g_look, now);
+    }
+    if (now >= nextFollow) {
+        nextFollow = now + 1;
+        followUp(now, false);
+    }
+    if (now >= nextCount) {
+        nextCount = now + 5;
+        int remote = 0, online = 0, ssh = 0, winrm = 0;
+        if (!g_demo) {   // the invented machines connect over nothing
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (auto& h : g_hosts) {
+                if (h->local) continue;
+                remote++;
+                if (h->state != HostState::Online) continue;
+                online++;
+                const Transport via = h->active.load();
+                ssh += via == Transport::Ssh;
+                winrm += via == Transport::WinRm;
+            }
+        }
+        usage::tick(remote, online, ssh, winrm);
+    }
+    if (now >= nextPing) {
+        nextPing = now + 60;
+        telemetry::tick();
+    }
 }
 
 static void renderThread() {
@@ -4527,6 +4755,8 @@ static std::wstring publicKey(HWND owner) {
     if (code != 0 || k.empty())
         MessageBoxW(owner, L"Could not create a key with ssh-keygen. Is the Windows OpenSSH client installed?",
                     L"Farsight", MB_ICONERROR);
+    else
+        usage::did(usage::Did::CreateSshKey);
     return k;
 }
 
@@ -4708,22 +4938,21 @@ static void handleReq(HWND hwnd, UiReq* r) {
     POINT pt;
     GetCursorPos(&pt);
     if (req->kind == REQ_ADD) {
-        Host* h = addHost(req->name, false);
+        Host* h = addHost(req->name, false, true);
         g_selReq = h->id;
         saveHosts();
-        telemetry::used(telemetry::Use::MachineAdded);
     } else if (req->kind == REQ_REMOVE) {
         removeHost(req->hostId);
         if (!req->computer.empty()) DeleteFileW(credFile(req->computer).c_str());
         saveHosts();
-        telemetry::used(telemetry::Use::MachineRemoved);
+        usage::did(usage::Did::RemoveMachine);
     } else if (req->kind == REQ_COPY_SSH) {
         std::wstring key = publicKey(hwnd);
         g_copied = (!key.empty() && setClipboard(hwnd, setupCommand(key))) ? 1 : -1;
-        telemetry::used(telemetry::Use::SetupSsh);
+        usage::did(usage::Did::CopySshSetup);
     } else if (req->kind == REQ_COPY_WINRM) {
         g_copied = setClipboard(hwnd, winrmSetupCommand()) ? 2 : -1;
-        telemetry::used(telemetry::Use::SetupWinRm);
+        usage::did(usage::Did::CopyWinRmSetup);
     } else if (req->kind == REQ_ELEVATE) {
         // Start a second copy as administrator (Windows asks first); this one
         // closes only once that has been agreed to.
@@ -4735,14 +4964,12 @@ static void handleReq(HWND hwnd, UiReq* r) {
         sei.lpFile = exe;
         sei.lpParameters = g_demo ? L"--demo" : nullptr;
         sei.nShow = SW_SHOWNORMAL;
-        if (ShellExecuteExW(&sei)) {
-            telemetry::used(telemetry::Use::Elevate);
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
-        }
+        const bool agreed = ShellExecuteExW(&sei);
+        usage::restartAsAdmin(agreed ? telemetry::Word("agreed") : telemetry::Word("declined"), req->asked);
+        if (agreed) PostMessageW(hwnd, WM_CLOSE, 0, 0);
     } else if (req->kind == REQ_PURGE) {
         std::lock_guard<std::mutex> lk(g_mu);
         if (Host* h = hostById(req->hostId)) h->purgeStandby();
-        telemetry::used(telemetry::Use::ClearStandby);
     } else if (req->kind == REQ_OPEN_FOLDER) {
         const std::wstring f = settingsFile();
         ShellExecuteW(hwnd, L"open", f.substr(0, f.find_last_of(L"\\/")).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -4801,6 +5028,8 @@ static void handleReq(HWND hwnd, UiReq* r) {
         else if (cmd == CMD_SETTINGS) pushCmd(C_SETTINGS);
         else if (cmd > CMD_SHOW && cmd < CMD_SHOW + P_COUNT) pushCmd(C_TOGGLE_PANE, cmd - CMD_SHOW);
     } else if (req->kind == REQ_HOST_MENU) {
+        if (g_background) return;
+        usage::did(usage::Did::MachineMenu);
         enum { CMD_RECONNECT = 1, CMD_REMOVE, CMD_AUTO, CMD_SSH, CMD_WINRM, CMD_SIGNIN, CMD_FORGET, CMD_SETUP,
                CMD_SETUP_WINRM, CMD_TRUST };
         HMENU m = CreatePopupMenu();
@@ -4836,27 +5065,38 @@ static void handleReq(HWND hwnd, UiReq* r) {
         };
         if (cmd == CMD_RECONNECT) {
             withHost([](Host& h) { h.reconnect(); });
+            usage::did(usage::Did::Reconnect);
         } else if (cmd == CMD_REMOVE) {
             g_askRemove = req->hostId;   // the app asks first, in its own dialog
         } else if (cmd == CMD_AUTO || cmd == CMD_SSH || cmd == CMD_WINRM) {
             Transport t = cmd == CMD_SSH ? Transport::Ssh : cmd == CMD_WINRM ? Transport::WinRm : Transport::Auto;
             withHost([t](Host& h) { h.pref = t; h.reconnect(); });
             saveHosts();
+            if (t != req->pref) usage::changed(usage::Setting::ConnectUsing, static_cast<int>(t), "machine_menu");
         } else if (cmd == CMD_SIGNIN) {
-            if (signInForWinRm(hwnd, req->computer)) withHost([](Host& h) { h.reconnect(); });
+            if (signInForWinRm(hwnd, req->computer)) {
+                withHost([](Host& h) { h.reconnect(); });
+                usage::did(usage::Did::SignInWinRm);
+            }
         } else if (cmd == CMD_FORGET) {
             DeleteFileW(credFile(req->computer).c_str());
             withHost([](Host& h) { h.reconnect(); });
+            usage::did(usage::Did::ForgetSignIn);
         } else if (cmd == CMD_SETUP) {
             copySetupCommand(hwnd);
-            telemetry::used(telemetry::Use::SetupSsh);
+            usage::did(usage::Did::CopySshSetup);
         } else if (cmd == CMD_SETUP_WINRM) {
             copyWinRmSetupCommand(hwnd);
-            telemetry::used(telemetry::Use::SetupWinRm);
+            usage::did(usage::Did::CopyWinRmSetup);
         } else if (cmd == CMD_TRUST) {
-            if (trustForWinRm(hwnd, req->computer)) withHost([](Host& h) { h.reconnect(); });
+            if (trustForWinRm(hwnd, req->computer)) {
+                withHost([](Host& h) { h.reconnect(); });
+                usage::did(usage::Did::TrustWinRm);
+            }
         }
     } else if (req->kind == REQ_PROC_MENU) {
+        if (g_background) return;
+        usage::did(usage::Did::ProcessMenu);
         HMENU m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING, 1, fmt(L"End process  %s  (PID %u)", req->name.c_str(), req->pid).c_str());
         SetForegroundWindow(hwnd);
@@ -4865,14 +5105,19 @@ static void handleReq(HWND hwnd, UiReq* r) {
         if (cmd != 1) return;
         std::wstring q = fmt(L"End %s (PID %u) on %s?\n\nUnsaved data in that process will be lost.", req->name.c_str(),
                              req->pid, req->hostName.c_str());
-        if (MessageBoxW(hwnd, q.c_str(), L"Farsight", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
+        if (MessageBoxW(hwnd, q.c_str(), L"Farsight", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+            return usage::processEnded("cancelled", req->from, req->sortedBy, !req->local);
         std::lock_guard<std::mutex> lk(g_mu);
-        if (Host* h = hostById(req->hostId)) h->kill(req->pid);
-        telemetry::used(telemetry::Use::EndProcess);
+        if (Host* h = hostById(req->hostId)) {
+            h->kill(req->pid);
+            h->endings.push_back({req->pid, nowSec(), h->procSeq, req->from, req->sortedBy});
+        }
     }
 }
 
 static WINDOWPLACEMENT g_placement{};
+// GUID_SESSION_DISPLAY_STATUS: whether the screen this session is on is lit.
+static constexpr GUID kSessionDisplay{0x2b84c20e, 0xad23, 0x4ddf, {0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5}};
 
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -4962,7 +5207,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     CloseClipboard();
                 }
-            } else if (ch == 1 || ch >= 32) {
+            } else if (ch == 1 || ch == 3 || ch == 6 || ch >= 32) {
                 add = ch;
             }
             if (!add.empty()) {
@@ -5005,6 +5250,20 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_APP_SHOT:
             g_shotReq = static_cast<int>(wp);
+            return 0;
+        case WM_WTSSESSION_CHANGE:
+            if (wp == WTS_SESSION_LOCK) g_locked = true;
+            else if (wp == WTS_SESSION_UNLOCK) g_locked = false;
+            return 0;
+        case WM_POWERBROADCAST:
+            if (wp == PBT_POWERSETTINGCHANGE) {
+                const auto* s = reinterpret_cast<const POWERBROADCAST_SETTING*>(lp);
+                if (s && s->PowerSetting == kSessionDisplay && s->DataLength >= sizeof(DWORD))
+                    g_screenOff = *reinterpret_cast<const DWORD*>(s->Data) == 0;   // 1: on, 2: dimmed
+            }
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wp) usage::save();   // Windows does not wait for the usual way out
             return 0;
         case WM_DESTROY:
             g_placement.length = sizeof(g_placement);
@@ -5111,6 +5370,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     } else {
         ShowWindow(g_hwnd, show);
     }
+    if (telemetry::available()) {   // time with nobody able to see the window is not time in use
+        WTSRegisterSessionNotification(g_hwnd, NOTIFY_FOR_THIS_SESSION);
+        RegisterPowerSettingNotification(g_hwnd, &kSessionDisplay, DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
     std::thread render(renderThread);
 
     MSG msg;
@@ -5120,6 +5383,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     g_quit = true;
     render.join();
+    followUp(nowSec(), true);
+    usage::finish();   // before a new version is started, which would take this run for one that was cut short
     if (!g_demo) saveSettings(g_placement);
     // A new version was put in place: start it, now that it will find this run's settings.
     if (g_restart && !update::restart() && !g_background)
@@ -5133,9 +5398,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         hosts = std::move(g_hosts);
         g_hosts.clear();
     }
-    int remote = 0;
-    for (auto& h : hosts) remote += !h->local;
-    telemetry::shutdown(telemetry::Props().b("demo", g_demo).n("machines", remote));
+    telemetry::shutdown();
     for (auto& h : hosts) h->stop();
     return 0;
 }

@@ -24,6 +24,7 @@
 #include <cwctype>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -653,7 +654,7 @@ void checkNow() {
     bump();
 }
 
-void fail(const char* stage, const char* reason, const std::wstring& why) {
+void fail(telemetry::Word stage, telemetry::Word reason, const std::wstring& why) {
     std::wstring latest;
     {
         std::lock_guard<std::mutex> lk(S.mu);
@@ -664,8 +665,8 @@ void fail(const char* stage, const char* reason, const std::wstring& why) {
         bump();
     }
     telemetry::track("update_failed", telemetry::Props()
-                                          .s("from", ascii(S.current.str()))
-                                          .s("to", ascii(latest))
+                                          .version("from", ascii(S.current.str()))
+                                          .version("to", ascii(latest))
                                           .s("stage", stage)
                                           .s("reason", reason));
 }
@@ -745,7 +746,8 @@ void installNow() {
     if (S.quit || status != 200 || !wrote) {
         DeleteFileW(tmp.c_str());
         if (S.quit) return;
-        return fail("download", wrote ? "network" : "folder", wrote ? httpProblem(status, err) : L"Farsight could not write " + tmp);
+        return fail("download", wrote ? telemetry::Word("network") : telemetry::Word("folder"),
+                    wrote ? httpProblem(status, err) : L"Farsight could not write " + tmp);
     }
     {
         std::lock_guard<std::mutex> lk(S.mu);
@@ -755,24 +757,24 @@ void installNow() {
     }
 
     // Nothing is replaced until the download is shown to be what was published.
-    const char* bad = nullptr;
+    std::optional<telemetry::Word> bad;
     std::wstring badWhy;
     if (r.exeSize && got != r.exeSize) {
-        bad = "size";
+        bad = telemetry::Word("size");
         badWhy = L"the download is " + std::to_wstring(got) + L" bytes, not the " + std::to_wstring(r.exeSize) + L" the release lists";
     } else if (!startsLikeAProgram(tmp)) {
-        bad = "not_exe";
+        bad = telemetry::Word("not_exe");
         badWhy = L"the download is not a Windows program";
     } else if (sha256Of(tmp) != want) {
-        bad = "checksum";
+        bad = telemetry::Word("checksum");
         badWhy = L"the download does not match the SHA-256 checksum published with it";
     } else if (const Ver says = fileVersion(tmp); !(says == r.ver)) {
-        bad = "version";
+        bad = telemetry::Word("version");
         badWhy = L"the download says it is version " + says.str() + L", not " + r.ver.str();
     }
     if (bad) {
         DeleteFileW(tmp.c_str());
-        return fail("verify", bad, badWhy);
+        return fail("verify", *bad, badWhy);
     }
 
     // This copy steps aside as <exe>.old (or .old-<pid>, if an older copy still runs from .old), the download takes its name.

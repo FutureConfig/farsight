@@ -4,6 +4,7 @@
 // (25 per request, Aptabase's limit), so nothing here ever blocks the UI. A
 // daily cap keeps one install from flooding the service, and every event that
 // is sent is also appended to telemetry-log.jsonl for the user to read.
+#define NOMINMAX
 #include "telemetry.h"
 
 #include "params.h"   // the Aptabase key comes from farsight.params, not from here
@@ -16,26 +17,35 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cmath>
 #include <cstdio>
+#include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" __declspec(dllimport) LONG __stdcall RtlGetVersion(OSVERSIONINFOEXW*);
 
 namespace telemetry {
+
+// How this file, and no other, gets at the inside of an event, and at the few
+// values that are not written in the source.
+struct Inside {
+    static const std::string& json(const Props& p) { return p.json_; }
+    static void text(Props& p, Word key, const std::string& value);
+};
+
 namespace {
 
-constexpr char kSdk[] = "farsight-telemetry@1.0";
-constexpr int kDailyCap = 150;       // events per install per day
+constexpr char kSdk[] = "farsight-telemetry@1.1";
+constexpr int kDailyCap = 150;       // events per install per day,
+constexpr int kForReports = 40;      // the last of which are kept for summing up,
+constexpr int kPerName = 12;         // with no more than this of any one thing as it happens
+constexpr int kTerms = 2;            // what detailed usage covers: raised when that grows, so a yes to less is asked again
 constexpr size_t kMaxBatch = 25;     // Aptabase accepts at most 25 events a request
 constexpr size_t kMaxLogLines = 400;
 constexpr uint64_t kMinute = 60'000, kHour = 60 * kMinute, kDay = 24 * kHour;
-
-const char* const kUseName[] = {"files_view", "health_view", "connections_view", "heat_map", "pane_moved", "pane_resized", "pane_hidden",
-                                "layout_reset", "settings", "end_process", "clear_standby", "machine_added",
-                                "machine_removed", "setup_ssh", "setup_winrm", "elevate", "ssh_session", "winrm_session"};
-static_assert(sizeof(kUseName) / sizeof(kUseName[0]) == static_cast<size_t>(Use::Count));
 
 struct Event {
     uint64_t id, at;   // at: milliseconds since 1970, UTC
@@ -47,21 +57,26 @@ struct State {
     std::wstring ini, log, host;
     INTERNET_PORT port = 0;
     bool https = true, debug = false, started = false;
-    std::string version, key, osVersion, locale, arch, windows;
+    std::string version, key, osVersion, locale;
+    Word arch = "X64", windows = "11";
     int build = 0;
     uint64_t startedAt = 0;
 
     // Kept in telemetry.ini.
-    std::string installId, lastVersion, lastActiveDay, lastSummaryDay, capDay;
+    std::string installId, lastVersion, lastActiveDay, lastDayUsed, capDay;
     uint64_t installDate = 0;   // seconds since 1970
-    int launches = 0, sentToday = 0;
+    int launches = 0, daysUsed = 0, sentToday = 0;
+    std::string kept;           // usage.cpp's running totals, on their way there
 
     std::mutex mu;
     std::condition_variable wake;
     std::vector<Event> queue;
-    uint64_t nextId = 1, sessionStart = 0, lastTouch = 0;
-    std::string session;
-    bool quit = false, soon = false, capDirty = false;
+    uint64_t nextId = 1, sessionStart = 0, lastTouch = 0, earlierAt = 0;
+    std::string session, earlier;
+    std::string limitDay;              // the day the two below are for
+    std::map<std::string, int> told;   // things reported as they happened, by name
+    int leftOut = 0;
+    bool quit = false, soon = false, capDirty = false, keptDirty = false;
     std::thread worker;
 };
 // Never freed: the worker may still be sending when the process leaves.
@@ -69,7 +84,9 @@ State& S = *new State;
 
 std::atomic<bool> g_available{false}, g_basic{false};
 std::atomic<int> g_detailed{-1};   // -1 not answered yet, 0 no, 1 yes
-std::atomic<uint32_t> g_used{0};
+std::atomic<bool> g_askAgain{false};
+std::atomic<uint64_t> g_inUse{0};  // when the window could last be seen
+std::atomic<bool> g_break{false};  // it is back after an hour out of sight
 
 // ------------------------------------------------------------ helpers ----
 std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }   // ASCII only
@@ -159,7 +176,8 @@ void saveState() {   // S.mu held
     iniPut(L"launches", std::to_string(S.launches));
     iniPut(L"lastVersion", S.lastVersion);
     iniPut(L"lastActiveDay", S.lastActiveDay);
-    iniPut(L"lastSummaryDay", S.lastSummaryDay);
+    iniPut(L"lastDayUsed", S.lastDayUsed);
+    iniPut(L"daysUsed", std::to_string(S.daysUsed));
 }
 
 int daysSinceInstall() {   // S.mu held
@@ -168,33 +186,49 @@ int daysSinceInstall() {   // S.mu held
 }
 
 // Aptabase's numeric session id: start time in seconds times 10^8, plus a random suffix.
-const std::string& sessionFor(uint64_t now) {   // S.mu held
-    if (S.session.empty() || now - S.lastTouch >= kHour || now - S.sessionStart >= 6 * kDay) {
-        GUID g{};
-        CoCreateGuid(&g);
-        S.sessionStart = now;
-        S.session = std::to_string(now / 1000 * 100'000'000ull + g.Data1 % 100'000'000u);
+std::string newSession(uint64_t start) {
+    GUID g{};
+    CoCreateGuid(&g);
+    return std::to_string(start / 1000 * 100'000'000ull + g.Data1 % 100'000'000u);
+}
+// A session lasts until Farsight has not been used for an hour. Aptabase takes the time
+// from its first event to its last for its length, so what is reported about an earlier
+// one (a run that was cut short) must not go into this one.
+const std::string& sessionFor(uint64_t at) {   // S.mu held
+    if (!S.session.empty() && at < S.sessionStart) {
+        if (S.earlierAt != at) {
+            S.earlierAt = at;
+            S.earlier = newSession(at);
+        }
+        return S.earlier;
     }
-    S.lastTouch = now;
+    const uint64_t used = std::max(S.lastTouch, g_inUse.load(std::memory_order_relaxed));
+    if (S.session.empty() || g_break.exchange(false) || (at > used && at - used >= kHour) || at - S.sessionStart >= 6 * kDay) {
+        S.sessionStart = at;
+        S.session = newSession(at);
+    }
+    S.lastTouch = std::max(S.lastTouch, at);
     return S.session;
 }
 
-void enqueue(const char* name, const std::string& props, bool basicTier) {
+// at: when it happened, if not now. room: how much of the day's allowance has to stay free.
+void enqueue(Word name, const Props& props, bool basicTier, uint64_t at = 0, int room = 0) {
     const uint64_t now = unixMs();
+    if (at == 0 || at > now || now - at > 22 * kHour) at = now;   // Aptabase turns away events more than a day old
     std::lock_guard<std::mutex> lk(S.mu);
     const std::string day = today();
     if (S.capDay != day) { S.capDay = day; S.sentToday = 0; }
-    if (S.sentToday >= kDailyCap) return;
+    if (S.sentToday >= kDailyCap - room) { S.leftOut++; return; }
     S.sentToday++;
     S.capDirty = true;   // written by the worker: this may be the render thread
-    S.queue.push_back({S.nextId++, now, name, sessionFor(now), props, basicTier});
+    S.queue.push_back({S.nextId++, at, name.str(), sessionFor(at), Inside::json(props), basicTier});
 }
 
 // ------------------------------------------------------------- sending ----
 std::string bodyOf(const std::vector<Event>& batch) {
     std::string sys = "{\"isDebug\":" + std::string(S.debug ? "true" : "false") + ",\"osName\":\"Windows\",\"osVersion\":\"" +
                       esc(S.osVersion) + "\",\"locale\":\"" + esc(S.locale) + "\",\"appVersion\":\"" + esc(S.version) +
-                      "\",\"appBuildNumber\":null,\"deviceModel\":\"" + esc(S.arch) + "\",\"sdkVersion\":\"" + kSdk + "\"}";
+                      "\",\"appBuildNumber\":null,\"deviceModel\":\"" + S.arch.str() + "\",\"sdkVersion\":\"" + kSdk + "\"}";
     std::string out = "[";
     for (const Event& e : batch) {
         if (out.size() > 1) out += ',';
@@ -298,6 +332,10 @@ void worker() {
             iniPut(L"capDay", S.capDay);
             iniPut(L"sentToday", std::to_string(S.sentToday));
         }
+        if (S.keptDirty) {
+            S.keptDirty = false;
+            iniPut(L"running", S.kept);
+        }
         lk.unlock();
         if (g_basic || g_detailed == 1) flush();
         if (quit) return;
@@ -317,9 +355,9 @@ void environment(Props& p) {
     snprintf(screen, sizeof(screen), "%dx%d", GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     p.n("cpu_threads", GetActiveProcessorCount(ALL_PROCESSOR_GROUPS))
         .n("ram_gb", static_cast<double>((ms.ullTotalPhys + (1ull << 29)) >> 30))
-        .s("screen", screen)
         .n("monitors", GetSystemMetrics(SM_CMONITORS))
         .n("dpi_scale", GetDpiForSystem() * 100 / 96);
+    Inside::text(p, "screen", screen);
 
     // Where the exe lives, as a category rather than a path.
     wchar_t exe[MAX_PATH] = L"", buf[MAX_PATH];
@@ -333,7 +371,7 @@ void environment(Props& p) {
         const std::wstring root = std::wstring(buf) + sub;
         return path.compare(0, root.size(), root) == 0;
     };
-    const char* where = "other";
+    Word where = "other";
     if (path.find(L"\\build\\") != std::wstring::npos) where = "dev_build";
     else if (path.find(L"\\downloads\\") != std::wstring::npos) where = "downloads";
     else if (under(L"USERPROFILE", L"\\desktop\\")) where = "desktop";
@@ -346,17 +384,15 @@ void environment(Props& p) {
 
 // The start-up event. The install count carries only the first group; with
 // detailed usage on, the same event also describes the PC and the settings.
-void sendStarted(const char* kind, bool firstRun, const Props& extras) {
+void sendStarted(Word kind, bool firstRun, const Props& extras) {
     if (!basic() && !detailed()) return;
     Props p;
     {
         std::lock_guard<std::mutex> lk(S.mu);
-        p.s("install_id", S.installId)
-            .s("launch", kind)
-            .b("first_run", firstRun)
-            .n("launches_total", S.launches)
-            .s("install_week", isoWeek(S.installDate * 1000))
-            .n("days_since_install", daysSinceInstall())
+        Inside::text(p, "install_id", S.installId);
+        p.s("launch", kind).b("first_run", firstRun).n("launches_total", S.launches);
+        Inside::text(p, "install_week", isoWeek(S.installDate * 1000));
+        p.n("days_since_install", daysSinceInstall())
             .s("windows", S.windows)
             .n("os_build", S.build)
             .s("arch", S.arch)
@@ -364,9 +400,9 @@ void sendStarted(const char* kind, bool firstRun, const Props& extras) {
     }
     if (detailed()) {
         environment(p);
-        if (!extras.json.empty()) p.json += "," + extras.json;
+        p.add(extras);
     }
-    enqueue("app_started", p.json, basic());
+    enqueue("app_started", p, basic());
 }
 
 // Once a day while running, so an install that is never restarted still counts as in use.
@@ -379,39 +415,65 @@ void activePing() {
         if (S.lastActiveDay == day) return;
         S.lastActiveDay = day;
         saveState();
-        p.s("install_id", S.installId).n("days_since_install", daysSinceInstall());
+        Inside::text(p, "install_id", S.installId);
+        p.n("days_since_install", daysSinceInstall());
     }
-    enqueue("app_active", p.json, true);
+    enqueue("app_active", p, true);
+}
+
+// On how many days Farsight has been run. Counted on this PC; only detailed usage reports it.
+void countDay() {
+    std::lock_guard<std::mutex> lk(S.mu);
+    const std::string day = today();
+    if (S.lastDayUsed == day) return;
+    S.lastDayUsed = day;
+    S.daysUsed++;
+    saveState();
 }
 
 }   // namespace
 
 // --------------------------------------------------------------- Props ----
-Props& Props::s(const char* key, const std::string& value) {
-    if (!json.empty()) json += ',';
-    json += '"';
-    json += key;
-    json += "\":\"" + esc(value.substr(0, 180)) + "\"";
+void Inside::text(Props& p, Word key, const std::string& value) {
+    std::string& j = p.json_;
+    if (!j.empty()) j += ',';
+    j += '"';
+    j += key.str();
+    j += "\":\"" + esc(value.substr(0, 180)) + "\"";   // Aptabase cuts a value there itself
+}
+Props& Props::s(Word key, Word value) {
+    Inside::text(*this, key, value.str());
     return *this;
 }
-Props& Props::n(const char* key, double value) {
+Props& Props::version(Word key, const std::string& value) {
+    const bool ok = !value.empty() && value.size() <= 24 && value.find_first_not_of("0123456789.") == std::string::npos;
+    Inside::text(*this, key, ok ? value : "unknown");
+    return *this;
+}
+Props& Props::n(Word key, double value) {
+    if (!std::isfinite(value)) value = 0;   // JSON has no word for it, and one bad event loses the whole request
     char b[40];
     if (value == static_cast<double>(static_cast<long long>(value)) && value > -1e15 && value < 1e15)
         snprintf(b, sizeof(b), "%lld", static_cast<long long>(value));
     else
         snprintf(b, sizeof(b), "%.3f", value);
-    if (!json.empty()) json += ',';
-    json += '"';
-    json += key;
-    json += "\":";
-    json += b;
+    if (!json_.empty()) json_ += ',';
+    json_ += '"';
+    json_ += key.str();
+    json_ += "\":";
+    json_ += b;
     return *this;
 }
-Props& Props::b(const char* key, bool value) {
-    if (!json.empty()) json += ',';
-    json += '"';
-    json += key;
-    json += value ? "\":true" : "\":false";
+Props& Props::b(Word key, bool value) {
+    if (!json_.empty()) json_ += ',';
+    json_ += '"';
+    json_ += key.str();
+    json_ += value ? "\":true" : "\":false";
+    return *this;
+}
+Props& Props::add(const Props& more) {
+    if (!json_.empty() && !more.json_.empty()) json_ += ',';
+    json_ += more.json_;
     return *this;
 }
 
@@ -454,11 +516,11 @@ void init(const std::wstring& dataDir, const char* appVersion, bool automatedRun
     RtlGetVersion(&os);
     S.build = static_cast<int>(os.dwBuildNumber);
     S.osVersion = std::to_string(os.dwMajorVersion) + "." + std::to_string(os.dwMinorVersion) + "." + std::to_string(os.dwBuildNumber);
-    S.windows = os.wProductType != VER_NT_WORKSTATION ? "server" : os.dwBuildNumber >= 22000 ? "11" : "10";
+    S.windows = os.wProductType != VER_NT_WORKSTATION ? Word("server") : os.dwBuildNumber >= 22000 ? Word("11") : Word("10");
     SYSTEM_INFO si{};
     GetNativeSystemInfo(&si);
-    S.arch = si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? "Arm64"
-             : si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? "X64" : "X86";
+    S.arch = si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? Word("Arm64")
+             : si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? Word("X64") : Word("X86");
     wchar_t loc[LOCALE_NAME_MAX_LENGTH] = L"";
     GetUserDefaultLocaleName(loc, LOCALE_NAME_MAX_LENGTH);
     S.locale = narrow(loc).substr(0, 10);
@@ -474,11 +536,16 @@ void init(const std::wstring& dataDir, const char* appVersion, bool automatedRun
     S.launches = atoi(iniGet(L"launches", "0").c_str());
     S.lastVersion = iniGet(L"lastVersion");
     S.lastActiveDay = iniGet(L"lastActiveDay");
-    S.lastSummaryDay = iniGet(L"lastSummaryDay");
+    S.lastDayUsed = iniGet(L"lastDayUsed");
+    S.daysUsed = atoi(iniGet(L"daysUsed", "0").c_str());
     S.capDay = iniGet(L"capDay");
     S.sentToday = atoi(iniGet(L"sentToday", "0").c_str());
     g_basic = iniGet(L"basic", "1") != "0";
     g_detailed = std::clamp(atoi(iniGet(L"detailed", "-1").c_str()), -1, 1);
+    if (g_detailed == 1 && atoi(iniGet(L"detailedTerms", "1").c_str()) < kTerms) {
+        g_detailed = -1;   // agreed to, but to less than it covers now: nothing more is sent until asked again
+        g_askAgain = true;
+    }
 
     S.startedAt = unixMs();
     S.started = true;
@@ -486,15 +553,9 @@ void init(const std::wstring& dataDir, const char* appVersion, bool automatedRun
     S.worker = std::thread(worker);
 }
 
-void shutdown(const Props& sessionEnd) {
+void shutdown() {
     if (!S.started) return;
     S.started = false;
-    if (detailed()) {
-        Props p;
-        p.n("minutes", static_cast<double>((unixMs() - S.startedAt) / kMinute));
-        if (!sessionEnd.json.empty()) p.json += "," + sessionEnd.json;
-        enqueue("session_ended", p.json, false);
-    }
     {
         std::lock_guard<std::mutex> lk(S.mu);
         S.quit = true;
@@ -509,6 +570,7 @@ bool available() { return g_available.load(std::memory_order_relaxed); }
 bool basic() { return available() && g_basic.load(std::memory_order_relaxed); }
 bool detailed() { return available() && g_detailed.load(std::memory_order_relaxed) == 1; }
 bool undecided() { return available() && g_detailed.load(std::memory_order_relaxed) < 0; }
+bool askAgain() { return undecided() && g_askAgain.load(std::memory_order_relaxed); }
 
 void setBasic(bool on) {
     if (!available() || g_basic == on) return;
@@ -518,17 +580,22 @@ void setBasic(bool on) {
     if (!on) std::erase_if(S.queue, [](const Event& e) { return e.basicTier; });   // nothing more goes out
 }
 
-void setDetailed(bool on, const char* source, const Props& launchExtras) {
+void setDetailed(bool on, Word source, const Props& launchExtras) {
     if (!available()) return;
     const bool changed = g_detailed != (on ? 1 : 0);
     g_detailed = on ? 1 : 0;
     {
         std::lock_guard<std::mutex> lk(S.mu);
         iniPut(L"detailed", on ? "1" : "0");
-        if (!on) std::erase_if(S.queue, [](const Event& e) { return !e.basicTier; });
+        iniPut(L"detailedTerms", std::to_string(kTerms));
+        if (!on) {
+            std::erase_if(S.queue, [](const Event& e) { return !e.basicTier; });
+            S.kept.clear();
+            S.keptDirty = false;
+            iniPut(L"running", "");
+        }
     }
-    if (!on) { g_used = 0; return; }
-    if (!changed) return;
+    if (!on || !changed) return;
     track("telemetry_enabled", Props().s("source", source));
     sendStarted("consent", false, launchExtras);
     {
@@ -538,7 +605,7 @@ void setDetailed(bool on, const char* source, const Props& launchExtras) {
     S.wake.notify_all();
 }
 
-void launched(const char* kind, const Props& detailedExtras) {
+void launched(Word kind, const Props& detailedExtras, bool updatedInApp) {
     if (!available()) return;
     bool firstRun;
     std::string previous;
@@ -552,41 +619,69 @@ void launched(const char* kind, const Props& detailedExtras) {
         S.lastVersion = S.version;
         saveState();
     }
+    countDay();
     sendStarted(kind, firstRun, detailedExtras);
     activePing();
-    if (!previous.empty() && previous != S.version) track("app_upgraded", Props().s("from", previous).s("to", S.version));
+    if (!previous.empty() && previous != S.version)
+        track("app_upgraded", Props().version("from", previous).version("to", S.version)
+                                  .s("method", updatedInApp ? Word("in_the_app") : Word("by_hand")));
 }
 
-void tick(const Props& summary) {
+void tick() {
     if (!available()) return;
+    countDay();
     activePing();
+}
+
+void track(Word name, const Props& props) {
     if (!detailed()) return;
-    Props p;
     {
         std::lock_guard<std::mutex> lk(S.mu);
         const std::string day = today();
-        const uint64_t up = unixMs() - S.startedAt;
-        if (S.lastSummaryDay == day || up < 10 * kMinute) return;
-        S.lastSummaryDay = day;
-        saveState();
-        p.n("days_since_install", daysSinceInstall())
-            .s("install_week", isoWeek(S.installDate * 1000))
-            .n("uptime_hours", static_cast<double>(up / (kHour / 10)) / 10.0);
+        if (S.limitDay != day) { S.limitDay = day; S.told.clear(); }
+        if (S.told[name.str()] >= kPerName) { S.leftOut++; return; }
+        S.told[name.str()]++;
     }
-    if (!summary.json.empty()) p.json += "," + summary.json;
-    enqueue("daily_summary", p.json, false);
+    enqueue(name, props, false, 0, kForReports);
 }
 
-void used(Use what) {
-    if (g_detailed.load(std::memory_order_relaxed) != 1 || !available()) return;
-    const uint32_t bit = 1u << static_cast<int>(what);
-    if (g_used.load(std::memory_order_relaxed) & bit) return;
-    if (g_used.fetch_or(bit) & bit) return;
-    track("feature_used", Props().s("feature", kUseName[static_cast<int>(what)]));
+void report(Word name, const Props& props, uint64_t at) {
+    if (detailed()) enqueue(name, props, false, at);
 }
 
-void track(const char* name, const Props& props) {
-    if (detailed()) enqueue(name, props.json, false);
+int leftOut() {
+    std::lock_guard<std::mutex> lk(S.mu);
+    return std::exchange(S.leftOut, 0);
+}
+
+void aboutInstall(Props& p) {
+    std::lock_guard<std::mutex> lk(S.mu);
+    const int days = daysSinceInstall();
+    Inside::text(p, "install_id", S.installId);
+    p.s("install_age", days < 1 ? Word("first_day") : days < 7 ? Word("first_week") : days < 30 ? Word("first_month") : Word("older"))
+        .n("days_since_install", days)
+        .n("days_used", S.daysUsed)
+        .n("launches_total", S.launches);
+}
+
+void keep(const std::string& totals, bool now) {
+    if (!available() || (!detailed() && !totals.empty())) return;
+    std::lock_guard<std::mutex> lk(S.mu);
+    S.kept = totals;
+    S.keptDirty = !now;   // the worker writes it, unless there is no time to wait for that
+    if (now) iniPut(L"running", totals);
+}
+
+std::string kept() {
+    if (!available()) return {};
+    std::wstring running(8192, L'\0');
+    running.resize(GetPrivateProfileStringW(L"telemetry", L"running", L"", running.data(), 8192, S.ini.c_str()));
+    return narrow(running);
+}
+
+void stillInUse() {
+    const uint64_t now = unixMs(), last = g_inUse.exchange(now);
+    if (last && now > last && now - last >= kHour) g_break = true;
 }
 
 std::wstring logFile() { return S.log; }

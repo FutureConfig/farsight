@@ -17,10 +17,12 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "collector.h"
 #include "proto.h"
+#include "usage.h"
 
 constexpr uint64_t CAP = 8192;   // samples of history kept per series (power of two)
 constexpr int AGENT_RESOURCE_ID = 101;
@@ -291,6 +293,10 @@ struct Host {
     std::atomic<double> purgeAt{-1e9};   // when it was asked for
     uint64_t purgeFrom = 0;              // standby size at that moment
     uint64_t purgeFreed = 0;             // the most it has been seen to shrink by since
+    bool purgeTold = true;               // usage statistics know how it went
+    // Processes ended from here, each followed until the machine no longer lists it.
+    struct Ending { uint32_t pid; double at; uint64_t seq; usage::View from; int sortedBy; };
+    std::vector<Ending> endings;
     // Hardware health (proto::Health): worded by the machine itself, grouped here for display.
     struct HealthRow {
         uint8_t group = 0, index = proto::HEALTH_ALL, level = 0;
@@ -319,7 +325,35 @@ struct Host {
     HANDLE hProcess = nullptr, hStdin = nullptr;   // guarded by connMu
     int sentInterval = 0;
 
+    // How connecting goes, for the usage statistics: reasons from a fixed list,
+    // never ssh's own words, which name the machine. The connection thread's, but for asked.
+    struct Tried {
+        usage::Why ssh = usage::Why::NotTried, winrm = usage::Why::NotTried;
+        bool operator==(const Tried&) const = default;
+    };
+    Tried tried, before, told;       // this round, the last one that failed, and the last one reported
+    bool addedNow = false;           // added while Farsight was running, and has not answered yet
+    double addedAt = 0;
+    int failedRounds = 0;
+    std::atomic<bool> asked{false};  // Reconnect was chosen, so the end of a session is no surprise
+
     ~Host() { CloseHandle(wake); }
+
+    void answered(bool overWinRm) {
+        if (addedNow)
+            usage::firstConnection(overWinRm, tried.ssh == usage::Why::NotTried ? before.ssh : tried.ssh, before.winrm, failedRounds,
+                                   (nowSec() - addedAt) / 60);
+        addedNow = asked = false;
+    }
+    void roundFailed() {
+        failedRounds++;
+        before = std::exchange(tried, {});
+        if (!(before == told) && usage::connectFailed(addedNow, before.ssh, before.winrm)) told = before;
+    }
+    void sessionLost() {
+        if (!asked.exchange(false)) usage::connectionLost();
+        tried = {};
+    }
 
     uint64_t first() const { return n > CAP ? n - CAP : 0; }
     double timeAt(uint64_t i) const { return t[i & (CAP - 1)]; }
@@ -610,8 +644,11 @@ struct Host {
 
     void kill(uint32_t pid);   // defined after the transports
     void purgeStandby();
+    // Has the standby list shrunk by enough since then for that to be the reason?
+    bool purgeWorked() const { return purgeFreed >= std::max<uint64_t>(purgeFrom / 4, 16ull << 20); }
 
     void reconnect() {
+        asked = true;
         {
             std::lock_guard<std::mutex> lk(connMu);
             if (hProcess) TerminateProcess(hProcess, 1);
@@ -713,6 +750,21 @@ inline const wchar_t* kSshOpts =
 
 enum class SessionEnd { WasOnline, SshFailed, AgentMissing, WinRmFailed, Restart, Quit };
 
+// Which of the usual reasons a line from ssh comes down to.
+inline usage::Why sshWhy(const std::wstring& err) {
+    using usage::Why;
+    auto has = [&](const wchar_t* s) { return err.find(s) != std::wstring::npos; };
+    if (has(L"Could not start ssh.exe")) return Why::NoSshHere;
+    if (has(L"Could not resolve hostname")) return Why::NameNotFound;
+    if (has(L"timed out")) return Why::TimedOut;
+    if (has(L"Connection refused")) return Why::Refused;
+    if (has(L"unreachable") || has(L"No route to host")) return Why::Unreachable;
+    if (has(L"Permission denied") || has(L"authentication failures")) return Why::KeyNotAccepted;
+    if (has(L"Host key verification failed") || has(L"IDENTIFICATION HAS CHANGED")) return Why::HostKeyChanged;
+    if (has(L"Connection closed") || has(L"Connection reset") || has(L"closed by remote host")) return Why::Dropped;
+    return Why::Other;
+}
+
 inline SessionEnd runSession(Host* h, std::wstring& err) {
     int interval = g_intervalMs.load();
     std::wstring cmd = std::wstring(L"ssh.exe -T ") + kSshOpts + h->sshPort(L"-p") + L" -- " + h->target +
@@ -765,6 +817,7 @@ inline SessionEnd runSession(Host* h, std::wstring& err) {
             logf(L"[%s] hello from %s", h->target.c_str(), widen(hello.host).c_str());
             h->active = Transport::Ssh;
             h->onHello(hello);
+            h->answered(false);
             gotHello = true;
         } else if (hdr.type == proto::F_FAST) {
             proto::Fast f;
@@ -970,6 +1023,14 @@ inline std::wstring winrmPrelude(const std::wstring& computer, int port = 0) {
            L"if($m -match 'TrustedHosts'){$k='trust'};Fail $k $m};";
 }
 
+// The same reasons as words for the usage statistics.
+inline usage::Why winrmWhy(const std::wstring& kind) {
+    using usage::Why;
+    return kind == L"trust" ? Why::NotTrusted : kind == L"auth" ? Why::AccessDenied : kind == L"cred" ? Why::SignInUnreadable
+         : kind == L"connect" ? Why::CannotConnect : kind == L"copy" ? Why::CopyFailed
+         : kind == L"run" || kind == L"ended" ? Why::AgentDidNotStart : Why::Other;
+}
+
 inline std::wstring winrmFriendly(const std::wstring& kind, const std::wstring& msg, const std::wstring& computer) {
     if (kind == L"trust")
         return L"WinRM: this PC does not trust " + computer + L" yet \x2013 right-click the machine, Trust for WinRM";
@@ -1021,6 +1082,7 @@ inline SessionEnd runSessionWinRm(Host* h, std::wstring& err) {
     logf(L"[%s] winrm session (%d ms) to %s", h->target.c_str(), interval, computer.c_str());
     if (!spawn(psCommandLine(script), c, nullptr)) {
         err = L"WinRM: could not start powershell.exe";
+        h->tried.winrm = usage::Why::NoPowerShell;
         return SessionEnd::WinRmFailed;
     }
     {
@@ -1071,6 +1133,7 @@ inline SessionEnd runSessionWinRm(Host* h, std::wstring& err) {
                 logf(L"[%s] hello from %s over WinRM", h->target.c_str(), widen(hello.host).c_str());
                 h->active = Transport::WinRm;
                 h->onHello(hello);
+                h->answered(true);
                 gotHello = true;
             } else if (hdr.type == proto::F_FAST) {
                 proto::Fast f;
@@ -1113,6 +1176,7 @@ inline SessionEnd runSessionWinRm(Host* h, std::wstring& err) {
     if (restart) return SessionEnd::Restart;
     if (gotHello) return SessionEnd::WasOnline;
     err = winrmFriendly(kind, message.empty() ? stderrText : message, computer);
+    h->tried.winrm = winrmWhy(kind);
     return SessionEnd::WinRmFailed;
 }
 
@@ -1147,6 +1211,7 @@ inline void Host::purgeStandby() {
     purgeFrom = memStandby;
     purgeFreed = 0;
     purgeAt = nowSec();
+    purgeTold = false;
     if (g_demo) return;   // the invented machines act it out (demo.h)
     if (local) {
         std::thread([] { Collector::purgeStandby(); }).detach();   // can take seconds on a large machine
@@ -1180,11 +1245,13 @@ inline void remoteLoop(Host* h) {
             if (e == SessionEnd::Restart) continue;
             if (e == SessionEnd::WasOnline) {
                 fails = 0;
+                h->sessionLost();
                 h->setState(HostState::Offline, L"Connection lost \x2013 reconnecting");
                 WaitForSingleObject(h->wake, 1000);
                 continue;
             }
             fails++;
+            h->roundFailed();
             if (pref == Transport::Auto) {
                 // Both ways failed this round; say why for each and start over with SSH.
                 h->setState(HostState::Offline,
@@ -1202,6 +1269,7 @@ inline void remoteLoop(Host* h) {
         if (e == SessionEnd::WasOnline) {
             fails = 0;
             deployed = false;
+            h->sessionLost();
             h->setState(HostState::Offline, L"Connection lost \x2013 reconnecting");
             WaitForSingleObject(h->wake, 1000);
             continue;
@@ -1218,6 +1286,7 @@ inline void remoteLoop(Host* h) {
         } else if (e == SessionEnd::AgentMissing && err.empty()) {
             err = L"Agent did not start";
         }
+        h->tried.ssh = e == SessionEnd::SshFailed ? sshWhy(err) : deployed ? usage::Why::AgentDidNotStart : usage::Why::CopyFailed;
         deployed = false;
         // A name that does not resolve will not resolve for WinRM either.
         bool noSuchHost = err.find(L"Could not resolve hostname") != std::wstring::npos;
@@ -1229,6 +1298,7 @@ inline void remoteLoop(Host* h) {
             continue;
         }
         fails++;
+        h->roundFailed();
         h->setState(HostState::Offline, err.empty() ? L"Unreachable" : err);
         backoff();
     }
@@ -1328,7 +1398,7 @@ inline std::wstring specOf(const Host& h) {
            (h.port ? L":" + std::to_wstring(h.port) : std::wstring());
 }
 
-inline Host* addHost(const std::wstring& spec, bool local) {
+inline Host* addHost(const std::wstring& spec, bool local, bool addedNow = false) {
     auto h = std::make_unique<Host>();
     Host* raw = h.get();
     Transport pref = Transport::Auto;
@@ -1339,6 +1409,8 @@ inline Host* addHost(const std::wstring& spec, bool local) {
     h->port = port;
     h->pref = pref;
     h->local = local;
+    h->addedNow = addedNow;
+    h->addedAt = nowSec();
     h->name = local ? L"This PC" : h->computer();
     {
         std::lock_guard<std::mutex> lk(g_mu);

@@ -228,8 +228,9 @@ stutters because the cache is not given up fast enough.
 Window position, the arrangement of the panes, time window, sample rate, HDR
 level and sort order are remembered in `%APPDATA%\Farsight\settings.ini`; the
 machine list is in `hosts.txt` beside it. **Settings** has a button that opens
-the folder. `telemetry.ini` there holds your usage-statistics choices and the
-random install id, and `telemetry-log.jsonl` lists every event that was sent.
+the folder. `telemetry.ini` there holds your usage-statistics choices, the
+random install id and, with detailed usage on, the counts of the current run;
+`telemetry-log.jsonl` lists every event that was sent.
 
 ### Machines that are not on your network
 
@@ -436,7 +437,8 @@ comes in two kinds, both anonymous and both sent by the viewer to
 and region from the connection and keeps a visitor hash that changes daily, but
 does not store your IP address. **Settings**, then **Usage statistics**, has a
 switch for each, and **See what has been sent** opens a local log of every
-event (each line marked `basic` or `detailed`).
+event (each line marked `basic` or `detailed`). Every event and every value
+either kind can send is listed in [docs/STATISTICS.md](docs/STATISTICS.md).
 
 <p align="center">
   <img src="docs/screenshot-usage.png" width="720" alt="The Usage statistics dialog, with a switch for the install count and one for detailed usage. Along the bottom of the window is the bar that asks about detailed usage once.">
@@ -451,23 +453,31 @@ started, the week it was first run and the days since, whether it was started as
 the demo, and whether detailed usage is on.
 
 **Detailed usage (off unless you turn it on).** Farsight asks once, in a bar
-along the bottom of the window. Saying yes adds:
+along the bottom of the window, and asks again if a new version covers more than
+you agreed to. Saying yes adds:
 
-| Event | What it says |
+| What is sent | What it is for |
 | --- | --- |
-| `app_started` (more fields) | this PC's processor count, memory, screen size, monitor count and display scaling; the kind of folder the exe runs from (Downloads, Desktop, Program Files, not the path); whether Farsight is elevated; how many machines are in the list and how many are pinned to SSH or WinRM; sample rate, time window, HDR on or off and its level, graphs or heat map, chip level, how many panes are hidden and whether the layout was changed; whether the update check is on |
-| `feature_used` | the first use in a session of: the Files view, the Health view, the Connections view, the heat map, moving, resizing or hiding a pane, resetting the layout, Settings, End process, Clear standby, adding or removing a machine, copying a setup command, Restart as administrator, an SSH session, a WinRM session |
-| `daily_summary` | once a day: hours running, machines in the list, how many are connected, and over which transport |
-| `session_ended` | how long Farsight ran and how many machines were in the list |
-| `telemetry_enabled`, `app_upgraded` | that detailed usage was switched on, and a change of version |
-| `update_failed` | that an update could not be installed: the versions it was from and to, the step (download, verify or install) and the reason, from a fixed list |
+| **What a run was for**, worked out from what was done in it: ending a process, freeing memory, finding a busy process, tracing disk activity or connections, checking hardware, setting up a machine, checking on several, or keeping watch from a second screen | knowing what people come to Farsight to do |
+| **The views**: which were in sight and for how long, whether you were working in them, what the lists were sorted by, and clicks that did nothing | seeing which views earn their place and which are puzzling |
+| **Whether it worked**: a process that ended or did not, standby memory that was cleared or was not, a machine that connected and how long that took, or why it could not be reached, as one of a fixed list of reasons | knowing what to fix first |
+| **The features you use** and how often, and tries at something Farsight does not have, such as Ctrl+F | knowing what is missing |
+| **How it is set up**: the settings and layout and when you change them, how many machines are in the list, and whether they connect over SSH or WinRM | choosing better defaults |
+| **This PC**: processor count, memory, screens, whether Farsight is elevated, and the kind of folder it runs from (Downloads, Desktop, Program Files, not the path) | knowing what it has to run on |
+| **Updates**: a change of version, and the step and the reason when one could not be installed | knowing that updates work |
+
+Most of this goes out as a summary when Farsight closes, or at the end of the day
+if it is left running. A demo run sends that it was a demo and nothing about what
+was done in it.
 
 **Never sent, in either kind:** the name or address of any machine, yours or the
 ones you watch; user names; process names; file names or paths; anything you
-type; any reading taken from a machine. Every value comes from a fixed list in
-the code ([`src/telemetry.cpp`](src/telemetry.cpp) and the calls to it in
-`src/app.cpp`). At most 150 events a day leave one install. The agent on a
-watched PC contains none of this code.
+type; any reading taken from a machine. A value is a number, a yes or no, or a
+word that is written out in the code, and the compiler refuses any other text.
+The only exceptions are made in [`src/telemetry.cpp`](src/telemetry.cpp): the
+random id, version numbers, the week of the first run and the size of the screen.
+At most 150 events a day leave one install. The agent on a watched PC contains
+none of this code.
 
 Turning a switch off stops that kind at once and discards anything still
 waiting to be sent. A copy you build yourself reports to the same Aptabase app,
@@ -543,9 +553,10 @@ What has not, yet:
   against GitHub itself. Releases from before updates were added cannot update
   themselves: download the first one that can by hand.
 - **Usage statistics over time.** What is sent, the two switches and the log
-  were checked against a stand-in on the same PC, and one test session was sent
-  to Aptabase and shown there. The once-a-day events and the daily limit have
-  not been seen in a real run.
+  were checked against a stand-in on the same PC, and a test session of an
+  earlier version was sent to Aptabase and shown there. The end of a day, a PC
+  that sleeps and the daily limits were run on a simulated clock, and have not
+  been seen in a real run.
 - **Clear standby on a real machine.** The button, the dialog and the readout
   are tested against invented machines, and real ones report that they allow
   it; the call itself has not been made on one.
@@ -588,7 +599,9 @@ version number lives in `src/version.h`; `src/farsight.manifest` repeats it.
 | `src/agent.cpp` | the remote agent: sample, write frames to stdout |
 | `src/model.h` | per-machine history and the SSH and WinRM connection threads |
 | `src/app.cpp` | window, HDR renderer, UI |
-| `src/telemetry.cpp` | the viewer's anonymous usage statistics (not part of the agent) |
+| `src/telemetry.cpp` | the viewer's anonymous usage statistics: the two switches, the limits and the sending (not part of the agent) |
+| `src/usage.cpp` | what detailed usage counts and how a run is summed up (not part of the agent) |
+| `docs/STATISTICS.md` | every event and value the usage statistics can send |
 | `src/update.cpp` | the viewer's update check and self-update (not part of the agent) |
 | `src/version.h` | the version number, for the exe's version resource, the update check and usage statistics |
 | `src/params.h` | reads the copy of `farsight.params` packed into the exe |
