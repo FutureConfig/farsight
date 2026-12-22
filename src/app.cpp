@@ -4546,6 +4546,8 @@ static void usageTick(double now, double start) {
     }
 }
 
+static void copyViewSettings(double now);   // with the settings, below
+
 static void renderThread() {
     SetThreadDescription(GetCurrentThread(), L"render");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -4570,6 +4572,7 @@ static void renderThread() {
     bool probed = false;
     while (!g_quit) {
         usageTick(nowSec(), start);
+        copyViewSettings(nowSec());
         if (IsIconic(g_hwnd)) { Sleep(50); continue; }
         resizeIfNeeded();
         if (g_checkHdr.exchange(false)) detectHdr();
@@ -4684,9 +4687,12 @@ static void loadSettings(WINDOWPLACEMENT& wp, bool& havePlacement) {
     }
 }
 
-static void saveSettings(const WINDOWPLACEMENT& wp) {
-    std::wstring f = settingsFile();
-    auto put = [&](const wchar_t* key, int v) { WritePrivateProfileStringW(L"view", key, std::to_wstring(v).c_str(), f.c_str()); };
+// The view settings as settings.ini holds them. They are the render thread's:
+// only that may ask for them, or wWinMain once it has stopped.
+using ViewSettings = std::vector<std::pair<const wchar_t*, std::wstring>>;
+static ViewSettings viewSettings() {
+    ViewSettings all;
+    auto put = [&](const wchar_t* key, int v) { all.emplace_back(key, std::to_wstring(v)); };
     put(L"window", g_windowIdx);
     put(L"rate", g_rateIdx);
     put(L"hdr", g_hdrLevel);
@@ -4704,13 +4710,44 @@ static void saveSettings(const WINDOWPLACEMENT& wp) {
     put(L"listeningSortColumn", g_connSort[1]);
     put(L"listeningSortDescending", g_connDesc[1] ? 1 : 0);
     put(L"layoutVersion", kLayoutVersion);
-    if (g_root) WritePrivateProfileStringW(L"view", L"layout", widen(layoutText(*g_root)).c_str(), f.c_str());
+    if (g_root) all.emplace_back(L"layout", widen(layoutText(*g_root)));
+    return all;
+}
+
+// A copy of them, at most a second old, for the window thread. That is the one
+// to hear that Windows is shutting down, and has to save them there and then.
+static std::mutex g_viewMu;
+static ViewSettings g_viewCopy;
+static void copyViewSettings(double now) {
+    static double next = 0;
+    if (now < next) return;
+    next = now + 1;
+    ViewSettings all = viewSettings();
+    std::lock_guard<std::mutex> lk(g_viewMu);
+    g_viewCopy.swap(all);
+}
+static ViewSettings viewCopy() {
+    std::lock_guard<std::mutex> lk(g_viewMu);
+    return g_viewCopy;
+}
+
+static WINDOWPLACEMENT placementOf(HWND hwnd) {
+    WINDOWPLACEMENT wp{sizeof(wp)};
+    if (!GetWindowPlacement(hwnd, &wp)) wp.length = 0;
+    return wp;
+}
+
+static void saveSettings(const ViewSettings& view, const WINDOWPLACEMENT& wp) {
+    const std::wstring f = settingsFile();
+    for (auto& [key, v] : view) WritePrivateProfileStringW(L"view", key, v.c_str(), f.c_str());
+    auto put = [&](const wchar_t* key, int v) { WritePrivateProfileStringW(L"view", key, std::to_wstring(v).c_str(), f.c_str()); };
     if (wp.length) {
         put(L"left", wp.rcNormalPosition.left);
         put(L"top", wp.rcNormalPosition.top);
         put(L"right", wp.rcNormalPosition.right);
         put(L"bottom", wp.rcNormalPosition.bottom);
-        put(L"maximized", wp.showCmd == SW_SHOWMAXIMIZED ? 1 : 0);
+        const bool minimized = wp.showCmd == SW_SHOWMINIMIZED;   // it comes back as it was before that
+        put(L"maximized", wp.showCmd == SW_SHOWMAXIMIZED || (minimized && (wp.flags & WPF_RESTORETOMAXIMIZED)) ? 1 : 0);
     }
 }
 
@@ -5263,11 +5300,13 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return TRUE;
         case WM_ENDSESSION:
-            if (wp) usage::save();   // Windows does not wait for the usual way out
+            if (wp) {   // Windows is shutting down, and ends the process without waiting for wWinMain to save anything
+                if (!g_demo) saveSettings(viewCopy(), placementOf(hwnd));
+                usage::save();
+            }
             return 0;
         case WM_DESTROY:
-            g_placement.length = sizeof(g_placement);
-            if (!GetWindowPlacement(hwnd, &g_placement)) g_placement.length = 0;
+            g_placement = placementOf(hwnd);
             PostQuitMessage(0);
             return 0;
     }
@@ -5385,7 +5424,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     render.join();
     followUp(nowSec(), true);
     usage::finish();   // before a new version is started, which would take this run for one that was cut short
-    if (!g_demo) saveSettings(g_placement);
+    if (!g_demo) saveSettings(viewSettings(), g_placement);
     // A new version was put in place: start it, now that it will find this run's settings.
     if (g_restart && !update::restart() && !g_background)
         MessageBoxW(nullptr, L"The new version of Farsight is installed, but it did not start. Please start Farsight again.",
