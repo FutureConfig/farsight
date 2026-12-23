@@ -16,7 +16,7 @@
 #include <d2d1effects.h>
 #include <d3d11.h>
 #include <dwmapi.h>
-#include <dwrite.h>
+#include <dwrite_3.h>
 #include <dxgi1_6.h>
 #include <wincred.h>
 #include <wincrypt.h>
@@ -467,18 +467,36 @@ static bool createTarget() {
 }
 
 static bool createFonts() {
-    struct Spec { const wchar_t* family; float size; DWRITE_FONT_WEIGHT weight; };
+    struct Spec { float size; DWRITE_FONT_WEIGHT weight; };
     const Spec specs[F_COUNT] = {
-        {L"Segoe UI Variable Text", 11.5f, DWRITE_FONT_WEIGHT_NORMAL},      // F_SMALL
-        {L"Segoe UI Variable Text", 13.f, DWRITE_FONT_WEIGHT_NORMAL},       // F_BODY
-        {L"Segoe UI Variable Text", 13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},    // F_BOLD
-        {L"Segoe UI Variable Text", 11.5f, DWRITE_FONT_WEIGHT_BOLD},        // F_TITLE
-        {L"Segoe UI Variable Display", 17.f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, // F_MED
-        {L"Segoe UI Variable Display", 30.f, DWRITE_FONT_WEIGHT_SEMI_LIGHT},// F_BIG
-        {L"Segoe UI Variable Display", 22.f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, // F_HEAD
+        {11.5f, DWRITE_FONT_WEIGHT_NORMAL},    // F_SMALL
+        {13.f, DWRITE_FONT_WEIGHT_NORMAL},     // F_BODY
+        {13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},  // F_BOLD
+        {11.5f, DWRITE_FONT_WEIGHT_BOLD},      // F_TITLE
+        {17.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},  // F_MED
+        {30.f, DWRITE_FONT_WEIGHT_SEMI_LIGHT}, // F_BIG
+        {22.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},  // F_HEAD
     };
+    // Windows 11 has one Segoe UI with different drawings for small and large
+    // letters: DirectWrite picks the one that suits each size. Before that
+    // there is the plain Segoe UI.
+    ComPtr<IDWriteFactory6> dw6;
+    ComPtr<IDWriteFontCollection2> families;
+    UINT32 at = 0;
+    BOOL variable = FALSE;
+    if (SUCCEEDED(G.dw.As(&dw6)) &&
+        SUCCEEDED(dw6->GetSystemFontCollection(FALSE, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, &families)))
+        families->FindFamilyName(L"Segoe UI Variable", &at, &variable);
     for (int i = 0; i < F_COUNT; i++) {
-        if (FAILED(G.dw->CreateTextFormat(specs[i].family, nullptr, specs[i].weight, DWRITE_FONT_STYLE_NORMAL,
+        const DWRITE_FONT_AXIS_VALUE weight{DWRITE_FONT_AXIS_TAG_WEIGHT, static_cast<float>(specs[i].weight)};
+        ComPtr<IDWriteTextFormat3> sized;
+        if (variable &&
+            SUCCEEDED(dw6->CreateTextFormat(L"Segoe UI Variable", families.Get(), &weight, 1, specs[i].size, L"en-us",
+                                            &sized)) &&
+            SUCCEEDED(sized->SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE)))
+            sized.As(&G.fonts[i]);
+        if (!G.fonts[i] &&
+            FAILED(G.dw->CreateTextFormat(L"Segoe UI", nullptr, specs[i].weight, DWRITE_FONT_STYLE_NORMAL,
                                           DWRITE_FONT_STRETCH_NORMAL, specs[i].size, L"en-us", &G.fonts[i])))
             return false;
         G.fonts[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -547,10 +565,12 @@ static bool createDevice() {
             return false;
         if (!createFonts()) return false;
     }
-    // The target is linear light, so glyph coverage should blend as-is:
-    // gamma 1 and no contrast boost switch DirectWrite's alpha correction off.
+    // The target is linear light, so glyph coverage should blend as-is. For a
+    // floating-point target that is gamma 2.2 and no contrast boost (measured:
+    // with gamma 1, a pixel that a white letter covers by half gets a third of
+    // its light, and thin strokes look ragged).
     ComPtr<IDWriteRenderingParams> rp;
-    if (SUCCEEDED(G.dw->CreateCustomRenderingParams(1.0f, 0.0f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT,
+    if (SUCCEEDED(G.dw->CreateCustomRenderingParams(2.2f, 0.0f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT,
                                                     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &rp)))
         G.dc->SetTextRenderingParams(rp.Get());
     G.dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
