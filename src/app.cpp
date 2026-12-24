@@ -48,6 +48,7 @@ static struct {
     float mx = -1e5f, my = -1e5f, wheel = 0;
     bool down = false;    // the left button is held
     int ups = 0;          // left button releases since the last frame
+    bool lost = false;    // the last of them was not one: something else took the mouse away
     std::vector<Click> clicks;
     std::vector<int> keys;
     std::wstring chars;   // typed text (WM_CHAR), plus 0x01, 0x03 and 0x06 for Ctrl+A, Ctrl+C and Ctrl+F
@@ -327,7 +328,7 @@ static void clipPop() { G.dc->PopAxisAlignedClip(); }
 // ---- per-frame input snapshot ------------------------------------------------
 static struct {
     float mx = -1e5f, my = -1e5f, wheel = 0;
-    bool down = false, released = false;
+    bool down = false, released = false, lost = false;
     std::vector<Click> clicks;
     std::vector<int> keys;
     std::wstring chars;
@@ -607,6 +608,28 @@ struct GraphStyle {
 static double g_buildAcc = 0;
 static int g_buildCount = 0;
 
+// A graph's geometry is built for one size. While a pane is changing size its
+// graphs are drawn stretched from what there is: building all of them anew for
+// every frame takes tens of milliseconds. Each is built again once it is at rest,
+// or too far out of shape, as far as the frame has time for it.
+static double g_reshapeAcc = 0;   // seconds this frame has spent on that
+static bool g_gliding = false;    // the pane being drawn is on its way to its place, and will have its size in a moment
+static bool g_busy = false;       // something is being dragged about: what takes long to build waits until it stops
+struct Shape {
+    float w = 0, h = 0;           // the size it was built for,
+    float lastW = 0, lastH = 0;   // and the size it was last drawn at
+    void set(const R& r) { w = lastW = r.w; h = lastH = r.h; }
+    // Whether to build it again now, for this size. If not, it is to be stretched to it.
+    bool due(const R& r) {
+        const bool resting = !g_gliding && r.w == lastW && r.h == lastH;
+        lastW = r.w;
+        lastH = r.h;
+        if (w == r.w && h == r.h) return false;
+        const float x = r.w / w, y = r.h / h;
+        return (resting || std::max({x, 1 / x, y, 1 / y}) > (g_gliding ? 2.5f : 1.25f)) && g_reshapeAcc < 0.002;
+    }
+};
+
 // Graph geometry is cached in pieces: finished history in blocks of BLOCK
 // points, and the block still being filled in pieces of SUB points, so a new
 // sample only ever re-tessellates a handful of points.
@@ -622,7 +645,8 @@ struct Chunk {
 
 struct GraphCache {
     uint64_t epoch = 0, stride = 0, laidN = ~0ull, laidK0 = ~0ull;
-    float w = 0, h = 0, vmax = 0;
+    Shape shape;
+    float vmax = 0;
     double window = 0;
     uint32_t theme = 0, used = 0;
     std::vector<Chunk> chunks;   // consecutive ids, oldest first
@@ -664,8 +688,8 @@ static void buildChunk(Chunk& ck, const Host& h, const Series& s, const GraphCac
     ck.core.Reset();
     ck.builtN = h.n;
     const uint64_t stride = gc.stride;
-    const double pps = gc.w / gc.window;
-    const float ht = gc.h, usable = gc.h - 1.5f;
+    const double pps = gc.shape.w / gc.window;
+    const float ht = gc.shape.h, usable = ht - 1.5f;
     const double gap = std::max(1.0, h.interval * 6.0) + stride * h.interval;
 
     static std::vector<D2D1_POINT_2F> pts;
@@ -737,25 +761,29 @@ static void drawSeries(uint64_t key, const Host& h, const Series& s, const R& r,
     gc.used = G.frame;
     if (h.n < 2 || r.w < 4 || r.h < 4) return;
 
+    const bool other = gc.chunks.empty() || gc.epoch != h.epoch || gc.vmax != vmax || gc.window != window;
+    const bool reshape = gc.shape.due(r) && !other;
+    const float w = other || reshape ? r.w : gc.shape.w;   // the width its geometry has, or is about to get
+
     // Decimate when there are more samples than pixels. The stride only moves
     // when it is clearly wrong, so it cannot flap and thrash the cache.
-    double ideal = (window / std::max(0.005, h.interval)) / (r.w * 1.5);
+    double ideal = (window / std::max(0.005, h.interval)) / (w * 1.5);
     uint64_t stride = gc.stride;
     if (stride == 0 || ideal > stride || ideal < stride * 0.4) stride = std::max<uint64_t>(1, static_cast<uint64_t>(ceil(ideal)));
 
-    if (gc.epoch != h.epoch || gc.w != r.w || gc.h != r.h || gc.vmax != vmax || gc.window != window ||
-        gc.stride != stride) {
+    if (other || reshape || gc.stride != stride) {
         gc.chunks.clear();
         gc.lineBrush.Reset();
         gc.laidN = ~0ull;
-        gc.epoch = h.epoch; gc.w = r.w; gc.h = r.h; gc.vmax = vmax; gc.window = window; gc.stride = stride;
+        gc.shape.set(r);
+        gc.epoch = h.epoch; gc.vmax = vmax; gc.window = window; gc.stride = stride;
     }
     if (gc.theme != G.theme || !gc.lineBrush) {
         gc.theme = G.theme;
         // Brightness encodes load: the line is at SDR level near zero and
         // climbs into the display's HDR headroom toward 100%.
-        gc.lineBrush = gradient(r.h, acc(st.color, 1.f, st.boost), acc(st.color, 1.f, 0.f));
-        gc.fillBrush = gradient(r.h, acc(st.color, st.fillA, st.boost * 0.35f), acc(st.color, st.fillA * 0.06f, 0.f));
+        gc.lineBrush = gradient(gc.shape.h, acc(st.color, 1.f, st.boost), acc(st.color, 1.f, 0.f));
+        gc.fillBrush = gradient(gc.shape.h, acc(st.color, st.fillA, st.boost * 0.35f), acc(st.color, st.fillA * 0.06f, 0.f));
     }
 
     uint64_t lastB = (h.n - 1) / stride;
@@ -785,16 +813,19 @@ static void drawSeries(uint64_t key, const Host& h, const Series& s, const R& r,
         if (ck.builtN == h.n || (ck.complete && ck.builtN)) continue;
         double tb = nowSec();
         buildChunk(ck, h, s, gc, st);
-        g_buildAcc += nowSec() - tb;
+        tb = nowSec() - tb;
+        g_buildAcc += tb;
         g_buildCount++;
+        if (reshape) g_reshapeAcc += tb;
     }
 
     double pps = r.w / window;
+    const auto stretch = D2D1::Matrix3x2F::Scale(r.w / gc.shape.w, r.h / gc.shape.h);   // by nothing, while it is at rest
     clipPush(r);
     D2D1_MATRIX_3X2_F old;
     G.dc->GetTransform(&old);
     auto place = [&](const Chunk& ck) {
-        G.dc->SetTransform(D2D1::Matrix3x2F::Translation(r.r() - static_cast<float>((tRight - ck.t0) * pps), r.y) * old);
+        G.dc->SetTransform(stretch * D2D1::Matrix3x2F::Translation(r.r() - static_cast<float>((tRight - ck.t0) * pps), r.y) * old);
     };
     if (gc.fillBrush) {
         G.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
@@ -923,13 +954,15 @@ struct TileGrid {
     }
 };
 
-static TileGrid tileGrid(const R& r, uint32_t n) {
+// like: with as many columns as that one has, if they fit.
+static TileGrid tileGrid(const R& r, uint32_t n, const TileGrid* like = nullptr) {
     TileGrid g;
     g.x = r.x;
     g.y = r.y;
     g.gap = n > 64 ? 3.f : 5.f;
     float best = 1e9f;
     for (int c = 1; c <= static_cast<int>(n); c++) {
+        if (like && c != like->cols) continue;
         int rows = (static_cast<int>(n) + c - 1) / c;
         float cw = floorf((r.w - g.gap * (c - 1)) / c), ch = floorf((r.h - g.gap * (rows - 1)) / rows);
         if (cw < 8 || ch < 8) continue;
@@ -937,7 +970,8 @@ static TileGrid tileGrid(const R& r, uint32_t n) {
         float score = fabsf(logf(cw / ch / 1.8f)) + (c * rows - static_cast<int>(n)) * 0.25f;
         if (score < best) { best = score; g.cols = c; g.rows = rows; g.cw = cw; g.ch = ch; }
     }
-    g.label = (g.ch >= 38 && g.cw >= 52) ? 16.f : 0.f;
+    if (like && g.cw < 8) return tileGrid(r, n);
+    g.label = like ? like->label : g.ch >= 38 && g.cw >= 52 ? 16.f : 0.f;
     return g;
 }
 
@@ -947,7 +981,8 @@ static struct {
     int host = 0;
     uint64_t epoch = 0, n = ~0ull;
     uint32_t theme = 0, logical = 0;
-    R r;
+    TileGrid grid;                 // what it was built for, as if the pane's corner were at 0,0
+    Shape shape;
     double window = 0, base = 0;   // base: pixel position of the tiles' right edge when the geometry was built
 } g_tiles;
 
@@ -1053,7 +1088,7 @@ static void buildTiles(const Host& h, const TileGrid& g, double window, double t
 // shown: the per-processor readings for the labels (refreshed a few times a second).
 static void coreTiles(const Host& h, const R& r, double window, double tRight, const std::vector<float>& shown) {
     if (!h.logical || h.coreHist.size() != CAP * h.logical) return;
-    const TileGrid g = tileGrid(r, h.logical);
+    const TileGrid g = tileGrid(r, h.logical, g_gliding && g_tiles.logical == h.logical ? &g_tiles.grid : nullptr);
     if (g.cw < 8) return;
     const float gh = g.ch - g.label;
 
@@ -1079,27 +1114,37 @@ static void coreTiles(const Host& h, const R& r, double window, double tRight, c
         if (f > 0.03f) rfill(g.cell(c), 4, acc(pal::cpu, 0.012f + 0.085f * f * f, f * 0.35f));
     }
 
+    // The curves are built with the grid's corner at 0,0, so that a pane being moved takes them along as they are.
     auto& T = g_tiles;
-    const double pps = g.cw / window, X = tRight * pps;
     const float margin = g.gap >= 5 ? 2.f : 1.f;
-    bool layout = T.host != h.id || T.epoch != h.epoch || T.logical != h.logical || T.r.x != r.x || T.r.y != r.y ||
-                  T.r.w != r.w || T.r.h != r.h || T.window != window;
-    if (layout || T.theme != G.theme || !T.lineBrush) {
-        T.lineBrush = tileBrush(g.y + g.label, g.ch + g.gap, gh, acc(pal::cpu, 1.f, 1.f), acc(pal::cpu, 1.f, 0.f));
-        T.fillBrush = tileBrush(g.y + g.label, g.ch + g.gap, gh, acc(pal::cpu, 0.30f, 0.35f), acc(pal::cpu, 0.03f, 0.f));
-    }
-    if (layout || T.theme != G.theme || T.n != h.n || X - T.base > margin || X < T.base) {
-        T.host = h.id; T.epoch = h.epoch; T.logical = h.logical; T.r = r; T.window = window; T.theme = G.theme;
+    const bool other = T.host != h.id || T.epoch != h.epoch || T.logical != h.logical || T.window != window ||
+                       T.grid.cols != g.cols || T.grid.label != g.label || T.theme != G.theme || !T.lineBrush;
+    const bool reshape = T.shape.due(r) && !other;
+    double X = tRight * (T.grid.cw / window);
+    // This takes longer than a frame lasts. Under a pane that is being dragged about, they just slide on for as long as they can.
+    if (other || X - T.base > margin || X < T.base || (!g_busy && (reshape || T.n != h.n))) {
+        const double tb = nowSec();
+        const bool resized = T.shape.w != r.w || T.shape.h != r.h;
+        T.grid = g;
+        T.grid.x = T.grid.y = 0;
+        T.shape.set(r);
+        if (other || resized) {
+            T.lineBrush = tileBrush(g.label, g.ch + g.gap, gh, acc(pal::cpu, 1.f, 1.f), acc(pal::cpu, 1.f, 0.f));
+            T.fillBrush = tileBrush(g.label, g.ch + g.gap, gh, acc(pal::cpu, 0.30f, 0.35f), acc(pal::cpu, 0.03f, 0.f));
+        }
+        T.host = h.id; T.epoch = h.epoch; T.logical = h.logical; T.window = window; T.theme = G.theme;
         T.n = h.n;
-        double tb = nowSec();
-        buildTiles(h, g, window, tRight, margin);
+        buildTiles(h, T.grid, window, tRight, margin);
+        X = tRight * (T.grid.cw / window);
         g_buildAcc += nowSec() - tb;
         g_buildCount++;
+        if (reshape) g_reshapeAcc += nowSec() - tb;
     }
     if (T.fill && T.line && T.fillBrush && T.lineBrush) {
+        const auto stretch = D2D1::Matrix3x2F::Scale((g.cw + g.gap) / (T.grid.cw + T.grid.gap), (g.ch + g.gap) / (T.grid.ch + T.grid.gap));
         D2D1_MATRIX_3X2_F old;
         G.dc->GetTransform(&old);
-        G.dc->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(T.base - X), 0) * old);
+        G.dc->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(T.base - X), 0) * stretch * D2D1::Matrix3x2F::Translation(g.x, g.y) * old);
         G.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         G.dc->DrawGeometryRealization(T.fill.Get(), T.fillBrush.Get());
         G.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1276,22 +1321,26 @@ static bool g_showStats = false;
 // ------------------------------------------------------------- layout ----
 // The window is tiled with panes. The arrangement is a tree: a split lays its
 // children out side by side or one above the other, and a leaf shows one pane
-// (or several list views as tabs). Dragging a pane by its heading moves it,
-// dragging the gap between two neighbours resizes them, and everything keeps
-// its share of the window when the window changes size.
+// (or several list views as tabs). Dragging a pane by its heading moves it, and
+// the others make room for it as it goes; dragging the gap between two
+// neighbours resizes them; and everything keeps its share of the window when
+// the window changes size.
 enum Pane { P_MACHINES, P_CPU, P_CORES, P_MEMORY, P_GPU, P_DISK, P_NET, P_PROCS, P_FILES, P_CONNS, P_HEALTH, P_COUNT };
 static const wchar_t* kPaneName[P_COUNT] = {L"Machines", L"CPU", L"Logical processors", L"Memory", L"GPU",
                                             L"Disks", L"Network", L"Processes", L"Files", L"Connections", L"Health"};
 static const char* kPaneKey[P_COUNT] = {"machines", "cpu", "cores", "memory", "gpu", "disk", "net",
                                         "procs", "files", "conns", "health"};
+static const wchar_t* kPaneTitle[P_COUNT] = {L"", L"CPU", L"LOGICAL PROCESSORS", L"MEMORY", L"GPU", L"DISK", L"NETWORK",
+                                             L"PROCESSES", L"FILES", L"CONNECTIONS", L"HEALTH"};
 static bool isList(int pane) { return pane >= P_PROCS; }
 // Saved arrangements carry this, so a view added since is put on show once
 // instead of being taken for one the user had hidden. 2: Connections.
 constexpr int kLayoutVersion = 2;
 
 static float g_scroll[P_COUNT] = {}, g_scrollTarget[P_COUNT] = {};
+static float g_scrollKept[P_COUNT] = {};   // as it was when a pane was picked up
 static void resetScroll() {
-    for (int i = P_PROCS; i < P_COUNT; i++) g_scroll[i] = g_scrollTarget[i] = 0;
+    for (int i = P_PROCS; i < P_COUNT; i++) g_scroll[i] = g_scrollTarget[i] = g_scrollKept[i] = 0;
 }
 
 // For the usage statistics (usage.h): what a pane is showing, what was on show
@@ -1332,7 +1381,10 @@ struct Node {
     std::vector<int> panes;           // leaf only
     int active = 0;                   // which of them is on show
     std::vector<std::unique_ptr<Node>> kids;
-    R r;                              // where it was put this frame
+    R r;                              // its place in the window this frame
+    R at;                             // leaf only: where it is drawn. The same, except while it is on its way there
+    bool moving = false;              // leaf only: it is on its way,
+    bool kept = false;                // or it is the empty place kept for the pane in hand
 };
 static std::unique_ptr<Node> g_root;
 static float g_machinesW = 252;       // the machine list keeps a width of its own instead of a share
@@ -1545,37 +1597,53 @@ static std::unique_ptr<Node> parseLayout(const std::string& s) {
 }
 
 // ---- changing the arrangement ----
+// Where a pane is to go.
 struct Drop {
-    Node* leaf = nullptr;
-    int side = -1;   // of the leaf: 0 left, 1 right, 2 above, 3 below, 4 join its tabs, 5 swap; of everything: 6 left, 7 right, 8 top, 9 bottom
-    R show;          // where the pane would land
+    int on = -1;     // which pane: beside it, or in exchange for it, or among its tabs; or none, along an edge of the window
+    int side = -1;   // of the pane: 0 left, 1 right, 2 above, 3 below, 4 join its tabs, 5 swap; of the window: 6 left,
+                     // 7 right, 8 top, 9 bottom. 10: stay in its row or column, as number `on` there. -1: nothing changes
+    bool vertical() const { return side == 2 || side == 3 || side == 8 || side == 9; }
+    bool after() const { return side == 1 || side == 3 || side == 7 || side == 9; }
+    bool operator==(const Drop&) const = default;
 };
 
-static void insertPane(int pane, const Drop& d) {
+static std::unique_ptr<Node> copyOf(const Node& n) {
+    auto c = std::make_unique<Node>();
+    c->leaf = n.leaf;
+    c->vert = n.vert;
+    c->size = n.size;
+    c->panes = n.panes;
+    c->active = n.active;
+    c->r = n.r;
+    for (auto& k : n.kids) c->kids.push_back(copyOf(*k));
+    return c;
+}
+
+static void insertPane(std::unique_ptr<Node>& root, int pane, const Drop& d) {
+    Node* to = d.on >= 0 ? leafOf(*root, d.on) : nullptr;
     if (d.side == 4) {
-        d.leaf->panes.push_back(pane);
-        d.leaf->active = static_cast<int>(d.leaf->panes.size()) - 1;
+        to->panes.push_back(pane);
+        to->active = static_cast<int>(to->panes.size()) - 1;
         return;
     }
     auto leaf = leafNode({pane});
-    const bool vertical = d.side == 2 || d.side == 3 || d.side >= 8;
-    const bool after = d.side == 1 || d.side == 3 || d.side == 7 || d.side == 9;
+    const bool vertical = d.vertical(), after = d.after();
     auto pair = [&](std::unique_ptr<Node> old, float size) {
         std::vector<std::unique_ptr<Node>> k;
         k.push_back(std::move(after ? old : leaf));
         k.push_back(std::move(after ? leaf : old));
         return splitNode(vertical, size, std::move(k));
     };
-    if (d.side >= 6) {   // along a whole edge of the window
+    if (!to) {   // along a whole edge of the window
         leaf->size = 0.3f;
-        g_root->size = 1;
-        g_root = pair(std::move(g_root), 1);
+        root->size = 1;
+        root = pair(std::move(root), 1);
         return;
     }
     size_t idx = 0;
-    Node* parent = parentOf(*g_root, d.leaf, idx);
+    Node* parent = parentOf(*root, to, idx);
     if (parent && parent->vert == vertical) {
-        if (!vertical && pinned(*d.leaf)) {
+        if (!vertical && pinned(*to)) {
             // The neighbour keeps its own width; the newcomer gets an average share of the rest.
             float sum = 0;
             int n = 0;
@@ -1583,20 +1651,22 @@ static void insertPane(int pane, const Drop& d) {
                 if (!pinned(*k)) { sum += k->size; n++; }
             leaf->size = n ? sum / n : 1.f;
         } else {
-            leaf->size = d.leaf->size * 0.5f;
-            d.leaf->size *= 0.5f;
+            // It takes half of its neighbour's place. The machine list has a width of its own, and takes only that.
+            const bool own = pane == P_MACHINES && !vertical && to->r.w > 0;
+            leaf->size = to->size * 0.5f;
+            to->size *= own ? std::max(0.25f, 1 - (g_machinesW + GAP) / to->r.w) : 0.5f;
         }
         parent->kids.insert(parent->kids.begin() + idx + (after ? 1 : 0), std::move(leaf));
         return;
     }
-    std::unique_ptr<Node>& slot = parent ? parent->kids[idx] : g_root;
+    std::unique_ptr<Node>& slot = parent ? parent->kids[idx] : root;
     const float size = slot->size;
     slot->size = 1;
     slot = pair(std::move(slot), size);
 }
 
-static void removePane(int pane) {
-    if (Node* l = leafOf(pane)) {
+static void removePane(Node& root, int pane) {
+    if (Node* l = leafOf(root, pane)) {
         const int at = static_cast<int>(std::find(l->panes.begin(), l->panes.end(), pane) - l->panes.begin());
         l->panes.erase(l->panes.begin() + at);
         if (l->active >= at) l->active--;   // the tab to its left takes over
@@ -1604,26 +1674,54 @@ static void removePane(int pane) {
     }
 }
 
-static void applyDrop(int pane, bool group, const Drop& d) {
-    Node* src = leafOf(pane);
-    if (!src || d.side < 0) return;
-    if (d.side == 5) {
-        std::swap(src->panes, d.leaf->panes);
-        std::swap(src->active, d.leaf->active);
-    } else {
-        // The pane goes first; with group, the tabs it shared a pane with follow it.
-        const std::vector<int> all = group ? src->panes : std::vector<int>{pane};
-        for (int p : all) removePane(p);
-        insertPane(pane, d);
-        if (Node* now = leafOf(pane)) {
-            for (int p : all)
-                if (p != pane) now->panes.push_back(p);
-            std::sort(now->panes.begin(), now->panes.end());   // tabs keep their usual order
-            now->active = static_cast<int>(std::find(now->panes.begin(), now->panes.end(), pane) - now->panes.begin());
-        }
-        normalize(g_root);
+// The machine list's column is as wide as the user made it, whatever its share
+// says. Written down as a share, that width stays should the list leave it.
+static void keepWidths(Node& n) {
+    if (n.leaf) return;
+    float len = 0, sum = 0;
+    for (auto& k : n.kids)
+        if (!pinned(*k)) { len += k->r.w; sum += k->size; }
+    for (auto& k : n.kids) {
+        if (!n.vert && len > 0 && pinned(*k)) k->size = k->r.w * sum / len;
+        keepWidths(*k);
     }
-    g_layoutRev++;
+}
+
+// Move a pane there; with group, all the tabs it shares its place with.
+static void applyDrop(std::unique_ptr<Node>& root, int pane, bool group, const Drop& d) {
+    Node* src = leafOf(*root, pane);
+    Node* to = d.on >= 0 && d.side < 6 ? leafOf(*root, d.on) : nullptr;
+    if (!src || d.side < 0 || (d.side < 6 && !to)) return;
+    if (d.side == 5) {
+        std::swap(src->panes, to->panes);
+        std::swap(src->active, to->active);
+        return;
+    }
+    const std::vector<int> all = group ? src->panes : std::vector<int>{pane};
+    // Within its own row or column it only changes places with its neighbours, and every size stays what it was.
+    size_t from = 0, at = 0;
+    Node* row = parentOf(*root, src, from);
+    if (row && d.side != 4 && all.size() == src->panes.size() &&
+        (d.side == 10 || (row->vert == d.vertical() && row == (to ? parentOf(*root, to, at) : root.get())))) {
+        std::unique_ptr<Node> leaf = std::move(row->kids[from]);
+        row->kids.erase(row->kids.begin() + from);
+        if (d.side == 10) at = d.on;
+        else if (!to) at = d.after() ? row->kids.size() : 0;
+        else at = at - (at > from ? 1 : 0) + (d.after() ? 1 : 0);
+        row->kids.insert(row->kids.begin() + std::min(at, row->kids.size()), std::move(leaf));
+        return;
+    }
+    if (d.side == 10) return;
+    // The pane goes first; the tabs it shared its place with follow it.
+    for (int p : all) removePane(*root, p);
+    insertPane(root, pane, d);
+    if (Node* now = leafOf(*root, pane)) {
+        for (int p : all)
+            if (p != pane) now->panes.push_back(p);
+        std::sort(now->panes.begin(), now->panes.end());   // tabs keep their usual order
+        now->active = static_cast<int>(std::find(now->panes.begin(), now->panes.end(), pane) - now->panes.begin());
+    }
+    normalize(root);
 }
 
 // Put a hidden pane back somewhere sensible: a list view joins the other
@@ -1635,22 +1733,22 @@ static void showPane(int pane) {
     Drop d;
     float best = -1;
     for (Node* l : ls)
-        if (isList(pane) && isList(l->panes[0])) { d.leaf = l; d.side = 4; break; }
+        if (isList(pane) && isList(l->panes[0])) { d = {l->panes[0], 4}; break; }
     // A graph goes among the graphs if there are any; failing that, beside whatever is largest.
-    for (int pass = 0; pass < 2 && !d.leaf; pass++)
+    for (int pass = 0; pass < 2 && d.on < 0; pass++)
         for (Node* l : ls) {
             if (pinned(*l) || (pass == 0 && isList(l->panes[0]) != isList(pane))) continue;
             const float area = l->r.w * l->r.h;
-            if (area > best) { best = area; d.leaf = l; d.side = l->r.w > l->r.h * 1.4f ? 1 : 3; }
+            if (area > best) { best = area; d = {l->panes[0], l->r.w > l->r.h * 1.4f ? 1 : 3}; }
         }
-    if (!d.leaf) d.side = 7;
-    insertPane(pane, d);
+    if (d.on < 0) d.side = 7;
+    insertPane(g_root, pane, d);
     normalize(g_root);
     g_layoutRev++;
 }
 static void hidePane(int pane) {
     if (pane == P_MACHINES || !leafOf(pane)) return;
-    removePane(pane);
+    removePane(*g_root, pane);
     normalize(g_root);
     g_layoutRev++;
 }
@@ -1663,8 +1761,59 @@ static struct {
     float start = 0, a = 0, b = 0;
     int pane = -1;
     bool group = false;     // every tab of the pane's leaf moves with it
-    float px = 0, py = 0;   // where the button went down
+    float px = 0, py = 0;   // where the button went down,
+    float handle = 0;       // and the left edge of the heading or the tab it went down on
+    int edge = -1;          // the edge of the window that was at, if any: it does not count until the pointer has left it
+    Drop to;                // what the others have made room for,
+    Drop next;              // where the pointer is now,
+    double since = 0;       // and since when
+    std::unique_ptr<Node> preview;   // the arrangement as it will be if the pane is let go now; none: as it is
 } g_drag;
+
+// ---- panes in motion ----
+// While a pane is being moved, the others show what letting go of it would come
+// to: each glides from where it is to where it would then be.
+struct Glide {
+    float at[4] = {}, v[4] = {};   // left, top, right and bottom, and how fast each is moving
+    uint32_t frame = 0;            // when it was last on screen
+
+    void set(const R& r) {
+        const float e[4] = {r.x, r.y, r.r(), r.b()};
+        std::copy(e, e + 4, at);
+        std::fill(v, v + 4, 0.f);
+    }
+    // One frame closer: a spring that comes to rest without overshooting. False once it is there.
+    bool step(const R& to, float dt) {
+        const float e[4] = {to.x, to.y, to.r(), to.b()}, k = 30.f, fade = expf(-k * dt);
+        bool moving = false;
+        for (int i = 0; i < 4; i++) {
+            const float d = at[i] - e[i], c = v[i] + k * d;
+            at[i] = e[i] + (d + c * dt) * fade;
+            v[i] = (v[i] - k * c * dt) * fade;
+            moving = moving || fabsf(at[i] - e[i]) > 0.5f || fabsf(v[i]) > 20.f;
+        }
+        if (!moving) set(to);
+        return moving;
+    }
+    // On whole pixels, so that a pane's border and the text in it move as one.
+    R rect() const {
+        auto px = [](float f) { return floorf(f * G.scale + 0.5f) / G.scale; };
+        return {px(at[0]), px(at[1]), px(at[2] - at[0]), px(at[3] - at[1])};
+    }
+};
+static Glide g_glide[P_COUNT];
+
+// The pane in hand: drawn above everything else, under the pointer, and once it is let go, on its way into its place.
+static struct {
+    Node leaf;               // the pane, and the tabs that come along. No panes: there is nothing in hand
+    float ox = 0, fx = 0;    // the pointer holds it this far from its left edge, plus this share of its width,
+    float oy = 0;            // and this far from its top
+    float mx = 0, my = 0;    // where the pointer was a frame ago
+    float shown = 0;         // 0..1: how far its frame, and the mark on the place kept for it, have faded in
+    Glide spot;              // that mark
+    bool on = false;         // panes may still be on their way
+    bool still = false;      // Windows is set not to animate: everything goes to its place at once
+} g_hand;
 
 // A pane's heading doubles as its handle. With group, the handle moves all the
 // tabs that share the pane; a single tab is pulled out by its own title.
@@ -1681,63 +1830,153 @@ static void grip(int pane, const R& r, bool group = false, bool hint = true) {
             g_drag.group = group;
             g_drag.px = c.x;
             g_drag.py = c.y;
+            g_drag.handle = r.x;
             break;   // the click itself is left for whatever else sits in the heading (a tab)
         }
 }
 
-static Drop dropTarget(int pane, bool group, float mx, float my) {
-    Drop d;
-    if (!g_root) return d;
-    Node* src = leafOf(pane);
-    const R a = g_root->r;
-    if (!a.has(mx, my) || !src) return d;
-    const float edge = 14;
-    if (!g_root->leaf) {
-        if (mx < a.x + edge) { d.side = 6; d.show = {a.x, a.y, a.w * 0.22f, a.h}; }
-        else if (mx > a.r() - edge) { d.side = 7; d.show = {a.r() - a.w * 0.22f, a.y, a.w * 0.22f, a.h}; }
-        else if (my < a.y + edge) { d.side = 8; d.show = {a.x, a.y, a.w, a.h * 0.22f}; }
-        else if (my > a.b() - edge) { d.side = 9; d.show = {a.x, a.b() - a.h * 0.22f, a.w, a.h * 0.22f}; }
-        if (d.side >= 0) return d;
-    }
+// Which edge of the window the pane in hand is at, numbered as in Drop; -1: none.
+static int edgeAt(float mx, float my) {
+    const R& a = g_root->r;
+    if (g_root->leaf) return -1;
+    return mx < a.x + 14 ? 6 : mx > a.r() - 14 ? 7 : my - g_hand.oy < a.y - 34 ? 8 : my > a.b() - 14 ? 9 : -1;
+}
+
+// Moved this far along its own row or column, where does a pane belong? It
+// changes places with a neighbour once it covers half of it.
+static Drop amongNeighbours(const Node& row, size_t from, float by) {
+    auto start = [&](size_t i) { return row.vert ? row.kids[i]->r.y : row.kids[i]->r.x; };
+    auto end = [&](size_t i) { return row.vert ? row.kids[i]->r.b() : row.kids[i]->r.r(); };
+    size_t to = from;
+    if (by > 0) while (to + 1 < row.kids.size() && end(from) + by > (start(to + 1) + end(to + 1)) * 0.5f) to++;
+    else while (to > 0 && start(from) + by < (start(to - 1) + end(to - 1)) * 0.5f) to--;
+    return to == from ? Drop{} : Drop{static_cast<int>(to), 10};
+}
+
+// What letting go of the pane here would come to. It goes by where everything
+// was when the pane was picked up: the places to choose from must not move off
+// because the others make room for the one that was chosen.
+static Drop dropTarget(float mx, float my) {
+    const Node* src = leafOf(g_drag.pane);
+    if (!src || !R{-24, 0, G.W + 48, G.H + 24}.has(mx, my)) return {};
+    if (const int edge = edgeAt(mx, my); edge >= 0 && edge != g_drag.edge) return {-1, edge};
+    // A pane hangs from its heading, so what it is over is what its heading is over.
+    const float top = my - g_hand.oy;
     std::vector<Node*> ls;
     leavesOf(*g_root, ls);
-    Node* best = nullptr;
+    const Node* best = src;
     float bestD = 1e9f;
-    for (Node* l : ls) {
-        const float dx = std::max({l->r.x - mx, 0.f, mx - l->r.r()}), dy = std::max({l->r.y - my, 0.f, my - l->r.b()});
+    for (const Node* l : ls) {
+        const float dx = std::max({l->r.x - mx, 0.f, mx - l->r.r()}), dy = std::max({l->r.y - GAP - (top + 20), 0.f, top + 20 - l->r.b()});
         if (dx + dy < bestD) { bestD = dx + dy; best = l; }
     }
-    if (!best) return d;
     const R& r = best->r;
-    const float fx = std::clamp((mx - r.x) / std::max(1.f, r.w), 0.f, 1.f), fy = std::clamp((my - r.y) / std::max(1.f, r.h), 0.f, 1.f);
-    const float dist[4] = {fx, 1 - fx, fy, 1 - fy};
-    int closest = 0;
-    for (int i = 1; i < 4; i++)
-        if (dist[i] < dist[closest]) closest = i;
-    const bool alone = group || src->panes.size() == 1;
-    int side = closest;
-    if (dist[closest] > 0.27f) {
-        if (best == src) return d;   // it is already there
-        bool lists = isList(pane);
-        for (int p : best->panes) lists = lists && isList(p);
-        if (lists) side = 4;
-        else if (alone) side = 5;
+    const bool alone = g_drag.group || src->panes.size() == 1;
+    const bool level = top > r.y - 18 && top < r.y + 44;   // heading beside heading
+    size_t from = 0, at = 0;
+    Node* row = parentOf(*g_root, src, from);
+    if (alone && !row) return {};
+
+    int other = -1;   // one of the panes there that is not the one being moved
+    bool lists = isList(g_drag.pane);
+    for (int p : best->panes) {
+        if (p != g_drag.pane) other = p;
+        lists = lists && isList(p);
     }
-    if (side <= 3 && best == src && alone) return d;
-    d.leaf = best;
-    d.side = side;
-    d.show = side == 0 ? R{r.x, r.y, r.w * 0.5f, r.h} : side == 1 ? R{r.x + r.w * 0.5f, r.y, r.w * 0.5f, r.h}
-           : side == 2 ? R{r.x, r.y, r.w, r.h * 0.5f} : side == 3 ? R{r.x, r.y + r.h * 0.5f, r.w, r.h * 0.5f} : r;
+    if (lists && my < r.y + 38 && (!alone || top > r.y - 18)) {   // in a row of tabs
+        if (best != src) return {other, 4};
+        if (!alone) return {};
+    }
+    Drop along;
+    const bool neighbour = alone && best != src && row == parentOf(*g_root, best, at);
+    if (alone) {
+        along = amongNeighbours(*row, from, row->vert ? my - g_drag.py : mx - g_drag.px);
+        if (best == src) return along;
+        for (auto& k : row->kids)
+            if (level && k->r.y == r.y && leafOf(*k, best->panes[0])) return along;
+    }
+
+    // Beside it, or in its place? A pane goes where it would have to move least; a tab is so small that it goes by the pointer.
+    const float x = (mx - r.x) / std::max(1.f, r.w), y = ((alone ? top : my) - r.y) / std::max(1.f, r.h);
+    const float away[4] = {x, 1 - x, y, 1 - y};
+    float zone[4] = {0.27f, 0.27f, 0.27f, 0.27f};
+    if (alone) {
+        // Lying squarely over it, it would have the pointer at this share of the width.
+        const float held = 0.5f + (g_hand.fx - 0.5f) * std::min(1.f, src->r.w / std::max(1.f, r.w));
+        const bool tall = r.h > src->r.h * 1.6f;   // there is room for it above, and in the middle
+        zone[0] = std::max(0.05f, held - 0.2f);
+        zone[1] = std::max(0.05f, 0.8f - held);
+        zone[2] = tall ? 0.15f : 0.f;
+        zone[3] = tall ? 0.55f : 0.65f;
+        if (neighbour) zone[row->vert ? 2 : 0] = zone[row->vert ? 3 : 1] = 0;
+    }
+    int side = -1;
+    float most = 0;
+    for (int i = 0; i < 4; i++)
+        if (zone[i] > 0 && 1 - away[i] / zone[i] > most) { most = 1 - away[i] / zone[i]; side = i; }
+    if (alone && top <= r.y - 18) {
+        if (neighbour && row->vert) return along;
+        side = 2;
+    }
+    if (side < 0) {
+        if (neighbour) return along;
+        if (best == src) return {};
+        side = lists ? 4 : alone ? 5 : static_cast<int>(std::min_element(away, away + 4) - away);
+    }
+    return other < 0 ? Drop{} : Drop{other, side};
+}
+
+// The same, except that what is on show stays until the pointer is clearly past its edge.
+static Drop dropAt(float mx, float my) {
+    const Drop d = dropTarget(mx, my);
+    const float slack = 6;
+    if (d == g_drag.to || dropTarget(mx - slack, my) == g_drag.to || dropTarget(mx + slack, my) == g_drag.to ||
+        dropTarget(mx, my - slack) == g_drag.to || dropTarget(mx, my + slack) == g_drag.to)
+        return g_drag.to;
     return d;
+}
+
+// The pane comes off the page: from here on it goes where the pointer goes.
+static void pickUp(double now) {
+    const Node* src = leafOf(g_drag.pane);
+    if (!src) { g_drag.kind = 0; return; }
+    const bool whole = g_drag.group || src->panes.size() == 1;
+    g_drag.kind = 3;
+    g_drag.to = g_drag.next = {};
+    g_drag.since = now;
+    g_drag.preview.reset();
+    std::copy(std::begin(g_scrollTarget), std::end(g_scrollTarget), g_scrollKept);
+
+    Node& card = g_hand.leaf;
+    card.panes = whole ? src->panes : std::vector<int>{g_drag.pane};
+    card.active = whole ? src->active : 0;
+    // A tab comes out by its title, which sits 8 inside the tab and 16 inside a pane.
+    const R from = whole ? src->at : R{g_drag.handle - 8, src->at.y, 100, 40};
+    g_hand.ox = whole ? 0 : g_drag.px - from.x;
+    g_hand.fx = whole ? (g_drag.px - from.x) / std::max(1.f, from.w) : 0;
+    g_hand.oy = g_drag.py - from.y;
+    g_drag.edge = edgeAt(g_drag.px, g_drag.py);
+    g_hand.mx = g_drag.px;
+    g_hand.my = g_drag.py;
+    g_hand.shown = 0;
+    g_hand.spot.set(src->r);
+    g_glide[card.panes[card.active]].set(from);
+    BOOL animate = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+    g_hand.still = !animate;
+    g_hand.on = true;
 }
 
 // Once a frame, before anything is placed: follow the mouse while something is
 // being dragged, and finish when the button comes up.
-static void updateDrag(bool modalOpen) {
+static void updateDrag(bool modalOpen, double now) {
+    // A place that is only passed over may be too tall for a list to stay scrolled as it was: that must not last.
+    if (g_drag.kind == 3) std::copy(std::begin(g_scrollKept), std::end(g_scrollKept), g_scrollTarget);
     if (!g_root) { g_drag.kind = 0; return; }
     if (modalOpen) { g_drag.kind = 0; return; }
     for (int k : in.keys)
         if (k == VK_ESCAPE) g_drag.kind = 0;
+    if (g_drag.kind == 3 && in.lost) g_drag.kind = 0;   // nobody let go of it: it goes back
     if (g_drag.kind == 1) {
         Node& n = *g_drag.node;
         Node &ka = *n.kids[g_drag.index], &kb = *n.kids[g_drag.index + 1];
@@ -1755,13 +1994,103 @@ static void updateDrag(bool modalOpen) {
         }
     } else if (g_drag.kind == 2) {
         if (!in.down) g_drag.kind = 0;
-        else if (fabsf(in.mx - g_drag.px) + fabsf(in.my - g_drag.py) > 7) g_drag.kind = 3;
-    } else if (g_drag.kind == 3 && !in.down) {
-        const Drop d = dropTarget(g_drag.pane, g_drag.group, in.mx, in.my);
-        if (d.side >= 0) usage::layoutChanged("moved", paneView(g_drag.pane));
-        applyDrop(g_drag.pane, g_drag.group, d);
-        g_drag.kind = 0;
+        else if (fabsf(in.mx - g_drag.px) + fabsf(in.my - g_drag.py) > 7) pickUp(now);
+    } else if (g_drag.kind == 3) {
+        if (edgeAt(in.mx, in.my) != g_drag.edge) g_drag.edge = -1;
+        const Drop d = dropAt(in.mx, in.my);
+        if (d != g_drag.next) { g_drag.next = d; g_drag.since = now; }
+        // The others make room once the pointer has been there for a moment, not for every place it passes over on its way.
+        if (d != g_drag.to && (!in.down || now - g_drag.since > 0.06)) {
+            g_drag.to = d;
+            g_drag.preview = copyOf(*g_root);
+            keepWidths(*g_drag.preview);
+            const std::string before = layoutText(*g_drag.preview);
+            applyDrop(g_drag.preview, g_drag.pane, g_drag.group, d);
+            if (layoutText(*g_drag.preview) == before) g_drag.preview.reset();   // that is where it is already
+            g_layoutRev++;
+        }
+        if (!in.down) {
+            // What was on show is how it stays.
+            if (g_drag.preview) {
+                g_root = std::move(g_drag.preview);
+                usage::layoutChanged("moved", paneView(g_drag.pane));
+            }
+            g_drag.kind = 0;
+            g_layoutRev++;
+        }
     }
+}
+
+// Work out where each pane is drawn in this frame: in its place, or on its way
+// there. The pane in hand goes with the pointer, as large as the place it would
+// get; where it would become a tab, only its heading is left of it.
+static void movePanes(const std::vector<Node*>& leaves, float headingW, float dt) {
+    static R area;
+    std::vector<int>& hand = g_hand.leaf.panes;
+    const bool held = g_drag.kind == 3 && !hand.empty();
+    // At once, without gliding, when the window changed size, and under a click: that has to find everything in its place.
+    const R& all = g_root->r;
+    const bool jump = !g_hand.on || g_hand.still || (!held && !in.clicks.empty()) ||
+                      all.x != area.x || all.y != area.y || all.w != area.w || all.h != area.h;
+    area = all;
+
+    Node* home = nullptr;   // where the pane in hand will be
+    bool moving = false;
+    for (Node* l : leaves) {
+        int other = -1;     // one of its panes that is not in hand: those know where it was
+        for (int p : l->panes) {
+            if (std::find(hand.begin(), hand.end(), p) == hand.end()) other = p;
+            else home = l;
+        }
+        l->at = l->r;
+        l->moving = false;
+        l->kept = other < 0;
+        if (l->kept) continue;
+        Glide g = g_glide[other];
+        if (!jump && g.frame + 1 == G.frame && g.step(l->r, dt)) {
+            l->moving = moving = true;
+            l->at = g.rect();
+        } else {
+            g.set(l->r);
+        }
+        g.frame = G.frame;
+        for (int p : l->panes)
+            if (std::find(hand.begin(), hand.end(), p) == hand.end()) g_glide[p] = g;
+    }
+    if (hand.empty()) { g_hand.on = moving; return; }
+
+    const bool tab = home && !home->kept;   // it shares that place with others
+    if (!home || (!held && tab)) {          // let go, as one of the tabs there
+        hand.clear();
+        g_hand.on = moving;
+        return;
+    }
+    Glide& g = g_glide[hand[g_hand.leaf.active]];
+    R to = home->r;
+    if (held) {
+        to.w = tab ? headingW : std::max(to.w, 150.f);
+        to.h = tab ? 40.f : std::max(to.h, 96.f);
+        const float dx = in.mx - g_hand.mx, dy = in.my - g_hand.my;
+        g.at[0] += dx; g.at[2] += dx;
+        g.at[1] += dy; g.at[3] += dy;
+        g_hand.mx = in.mx;
+        g_hand.my = in.my;
+        to.x = in.mx - std::min(g_hand.ox + g_hand.fx * to.w, to.w - 12);
+        to.y = in.my - std::min(g_hand.oy, to.h - 12);
+    }
+    const bool going = g_hand.leaf.moving = !jump && g.step(to, dt);
+    if (!going) g.set(to);
+    g.frame = G.frame;
+    g_hand.leaf.r = home->r;
+    g_hand.leaf.at = g.rect();
+    if (jump) g_hand.spot.set(home->r);
+    else g_hand.spot.step(home->r, dt);
+    g_hand.shown += ((held ? 1.f : 0.f) - g_hand.shown) * (jump ? 1.f : 1.f - expf(-dt * 20.f));
+    if (!held && !going) {   // it is in its place
+        hand.clear();
+        home->kept = false;
+    }
+    g_hand.on = held || going || moving;
 }
 
 // The gaps between panes: highlight under the mouse, and start a resize on a press.
@@ -2363,7 +2692,7 @@ static void modal(double now) {
             y += 38;
             R reset{x0 + w - 130, y, 130, 30};
             if (button(reset, L"Reset layout")) pushCmd(C_RESET_LAYOUT);
-            text(x0, y - 1, F_SMALL, col(pal::dim), L"Drag a pane by its heading to move it, or onto another to swap them.");
+            text(x0, y - 1, F_SMALL, col(pal::dim), L"Drag a pane by its heading to move it. The others make room as it goes.");
             text(x0, y + 15, F_SMALL, col(pal::dim), L"Drag the gap between two panes to resize them.");
             y += 44;
         }
@@ -3188,10 +3517,9 @@ static void connsView(Host& h, const R& r, float hy, float dt);
 // Processes, Files, Connections and Health. Each can have a pane to itself, or
 // several can share one, in which case their titles are the tabs.
 static void listPane(Node& n, Host& h, float dt) {
-    const R& r = n.r;
+    const R& r = n.at;
     rfill(r, 12, col(pal::panel));
     rstroke(r, 12, col(pal::border));
-    static const wchar_t* titles[P_COUNT - P_PROCS] = {L"PROCESSES", L"FILES", L"CONNECTIONS", L"HEALTH"};
     const int cur = n.panes[n.active];
     const bool tabs = n.panes.size() > 1;
 
@@ -3199,7 +3527,7 @@ static void listPane(Node& n, Host& h, float dt) {
     float tx = r.x + 16;
     for (int i = 0; i < static_cast<int>(n.panes.size()); i++) {
         const int pane = n.panes[i];
-        const wchar_t* title = titles[pane - P_PROCS];
+        const wchar_t* title = kPaneTitle[pane];
         float w = textW(F_TITLE, title);
         // Health carries a count while anything on this machine is not fine.
         const bool badge = pane == P_HEALTH && h.healthFlags > 0;
@@ -3240,6 +3568,16 @@ static void listPane(Node& n, Host& h, float dt) {
     else if (cur == P_HEALTH) healthView(h, r, hy, dt);
     else if (cur == P_CONNS) connsView(h, r, hy, dt);
     else procsView(h, r, hy, dt);
+}
+
+// As wide as the titles in that heading need, and no wider.
+static float headingWidth(const Node& n, const Host* h) {
+    float w = 26;
+    for (int pane : n.panes) {
+        w += textW(F_TITLE, kPaneTitle[pane]) + 20;
+        if (pane == P_HEALTH && h && h->healthFlags > 0) w += textW(F_SMALL, std::to_wstring(h->healthFlags)) + 17;
+    }
+    return w;
 }
 
 static std::wstring agoStr(uint64_t seconds) {
@@ -3723,7 +4061,6 @@ struct PaneCtx {
     const proto::Fast& f;   // the readout snapshot
     double now, window, tR, tL;
 };
-static const wchar_t* kPaneTitle[P_COUNT] = {L"", L"CPU", L"LOGICAL PROCESSORS", L"MEMORY", L"GPU", L"DISK", L"NETWORK", L"", L"", L"", L""};
 
 // A graph pane is picked up by the strip its title sits in.
 static void paneGrip(int pane, const R& r) { grip(pane, {r.x, r.y, r.w, std::min(52.f, r.h)}); }
@@ -3932,7 +4269,7 @@ static void gpuPane(const PaneCtx& c, const R& r) {
             if (gi < static_cast<int>(f.gpus.size())) gs = f.gpus[gi];
             std::wstring stats = L"VRAM " + bytesStr(double(gs.dedicatedUsed)) + L" / " + bytesStr(double(gd.dedicatedTotal));
             if (gs.temp > 0) stats += fmt(L"   \x00B7   %.0f \x00B0" L"C", gs.temp);
-            R pr = stack ? R{r.x, floorf(r.y + gi * (ph + GAP)), r.w, floorf(ph)} : R{floorf(r.x + gi * (pw + GAP)), r.y, floorf(pw), r.h};
+            R pr = stack ? R{r.x, r.y + floorf(gi * (ph + GAP)), r.w, floorf(ph)} : R{r.x + floorf(gi * (pw + GAP)), r.y, floorf(pw), r.h};
             std::wstring big = fmt(L"%.0f%%", gs.util);
             R gg = panel(pr, ng > 1 ? fmt(L"GPU %d", gi) : L"GPU", pal::gpu, shortGpu(gd.name), big, stats);
             paneGrip(P_GPU, pr);
@@ -4081,6 +4418,20 @@ static void paneMenu(int pane, const R& r) {
     usage::did(usage::Did::PaneMenu);
 }
 
+// The place kept for the pane in hand: an empty frame, or one around the list whose tabs it would join.
+static void drawSpot(const R& r, bool empty, float k) {
+    Dyn dyn;
+    if (empty) rfill(r, 12, acc(pal::cpu, 0.012f * k, 0.f));
+    rstroke(r, 12, acc(pal::cpu, 0.35f * k, 0.f), 1.5f);
+}
+// What lifts that pane off the page: a shadow under it, and a bright frame.
+static void drawLift(const R& r, bool frame, float k) {
+    Dyn dyn;
+    if (frame) return rstroke({r.x - 1, r.y - 1, r.w + 2, r.h + 2}, 13, acc(pal::cpu, 0.95f * k, 0.35f), 2.f);
+    for (int i = 7; i > 0; i--) rfill({r.x - i * 3, r.y - i * 3 + 5, r.w + i * 6, r.h + i * 6}, 12.f + i * 3, col(0x000000, 0.12f * k));
+    rfill(r, 12, col(pal::bg));   // several graphics cards leave gaps in their pane
+}
+
 // ---------------------------------------------------------------- frame ----
 static void drawFrame(double now, float dt) {
     {
@@ -4093,6 +4444,7 @@ static void drawFrame(double now, float dt) {
         in.chars = std::move(g_in.chars);
         in.down = g_in.down;
         in.released = g_in.ups > 0;
+        in.lost = std::exchange(g_in.lost, false);
         g_in.clicks.clear();
         g_in.keys.clear();
         g_in.chars.clear();
@@ -4199,7 +4551,7 @@ static void drawFrame(double now, float dt) {
     }
 
     // Place the panes. A drag in progress is followed first, so the frame shows where things are now.
-    updateDrag(modalOpen);
+    updateDrag(modalOpen, now);
     // Until detailed usage statistics have been answered, a bar along the bottom asks, once.
     const bool askUsage = telemetry::undecided() && G.W >= 700;
     // Above it, while there is a newer version (or this run is one), the update bar.
@@ -4209,9 +4561,16 @@ static void drawFrame(double now, float dt) {
     const float barsH = (askUsage ? 58.f : 0.f) + (showUpdate ? 58.f : 0.f);
     const R area{12, 62, G.W - 24, G.H - 62 - 12 - barsH};
     const bool roomForPanes = area.w >= 200 && area.h >= 150;
-    if (roomForPanes) place(*g_root, area);
+    if (!roomForPanes) { g_drag.kind = 0; g_hand.leaf.panes.clear(); }
+    Node* shown = g_drag.kind == 3 && g_drag.preview ? g_drag.preview.get() : g_root.get();
     std::vector<Node*> leaves;
-    leavesOf(*g_root, leaves);
+    leavesOf(*shown, leaves);
+    if (roomForPanes) {
+        place(*g_root, area);
+        if (shown != g_root.get()) place(*shown, area);
+        movePanes(leaves, headingWidth(g_hand.leaf, sel), dt);
+    }
+    const bool inHand = !g_hand.leaf.panes.empty();
     // While the selected machine is not connected, the largest graph pane says so.
     Node* largest = nullptr;
     for (Node* l : leaves)
@@ -4225,7 +4584,8 @@ static void drawFrame(double now, float dt) {
     mix(g_sortCol); mix(g_sortDesc); mix(g_fileSort); mix(g_fileDesc); mix(g_showStats); mix(static_cast<uint64_t>(now * 4.0));
     mix(g_connMode); mix(g_connSort[0]); mix(g_connSort[1]); mix(g_connDesc[0]); mix(g_connDesc[1]);
     mix(g_modal.kind); mix(g_layoutRev); mix(g_coresView); mix(g_chipLevel); mix(g_drag.kind); mix(askUsage);
-    mix(showUpdate); mix(ust.seq);
+    mix(showUpdate); mix(ust.seq); mix(inHand);
+    for (Node* l : leaves) mix(l->moving + 2 * l->kept);
     for (float v : g_scroll) {
         uint32_t scrollBits;
         memcpy(&scrollBits, &v, 4);
@@ -4242,9 +4602,12 @@ static void drawFrame(double now, float dt) {
     bool moved = in.mx != g_lastMx || in.my != g_lastMy;
     if (moved && g_lastMx > -1e4f && in.mx > -1e4f) g_pointerMoved = now;
     g_lastMx = in.mx; g_lastMy = in.my;
+    g_busy = (inHand || g_drag.kind == 1) && (now - g_pointerMoved < 0.1 || g_hand.leaf.moving ||
+             std::any_of(leaves.begin(), leaves.end(), [](const Node* l) { return l->moving; }));
     // Input can change state during the dynamic pass, after the static layer
-    // was painted, so repaint on the following frame as well.
-    if (moved || !in.clicks.empty() || !in.keys.empty() || !in.chars.empty() || in.wheel != 0) g_dirty = 2;
+    // was painted, so repaint on the following frame as well. (Nothing takes
+    // notice of the pointer while a pane is in hand, and that is not in the layer.)
+    if ((moved && g_drag.kind != 3) || !in.clicks.empty() || !in.keys.empty() || !in.chars.empty() || in.wheel != 0) g_dirty = 2;
 
     // For the usage statistics: what this frame shows, and whether anybody is using it.
     if (!in.clicks.empty() || !in.keys.empty() || !in.chars.empty() || in.wheel != 0 || (g_pointerMoved == now && g_look.front))
@@ -4261,65 +4624,60 @@ static void drawFrame(double now, float dt) {
     auto ui = [&] {
         cursor = 0;
         // While something is being dragged, nothing underneath reacts to the mouse.
-        g_block = modalOpen || g_drag.kind == 1 || g_drag.kind == 3;
+        g_block = modalOpen || g_drag.kind == 1 || inHand;
         if (sel) header(*sel, now);
+        std::optional<PaneCtx> ctx;
+        if (sel && sel->haveHello) {
+            const double tR = tRightOf(*sel, now), window = kWindows[g_windowIdx];
+            ctx.emplace(PaneCtx{*sel, snapOf(*sel, now, 0).f, now, window, tR, tR - window});
+        }
+        auto drawPane = [&](Node& l) {
+            const R& r = l.at;
+            if (r.w < 60 || r.h < 36) return;
+            const int pane = l.panes[l.active], tips = g_tipsShown;
+            g_gliding = l.moving;
+            if (pane == P_MACHINES) machinesPane(r, now, dt);
+            else if (!sel) return;
+            else if (isList(pane)) listPane(l, *sel, dt);
+            else if (!ctx) waitingPane(*sel, pane, r, &l == largest || (&l == &g_hand.leaf && largest && largest->kept));
+            else if (pane == P_CPU) cpuPane(*ctx, r);
+            else if (pane == P_CORES) coresPane(*ctx, r);
+            else if (pane == P_MEMORY) memoryPane(*ctx, r);
+            else if (pane == P_GPU) gpuPane(*ctx, r);
+            else if (pane == P_DISK) diskPane(*ctx, r);
+            else if (pane == P_NET) netPane(*ctx, r);
+            paneMenu(pane, r);
+            if (g_pass != 1 || (!ctx && !isList(pane) && pane != P_MACHINES)) return;
+            noteUse(pane, r, g_tipsShown != tips, now);
+            // A click that is still here did nothing, unless it takes hold of a heading or only brought the window to the front.
+            if (!in.clicks.empty() && g_drag.kind == 0 && g_look.front && clicked(r)) usage::deadClick(viewOf(pane));
+        };
+        // A pane on the move is no part of the static layer. It is drawn in one go every frame,
+        // what stands still in it first, so that it covers whatever it passes over.
+        auto drawWhole = [&](Node& l) {
+            g_pass = 0;
+            drawPane(l);
+            g_pass = 1;
+            drawPane(l);
+        };
         if (roomForPanes) {
-            std::optional<PaneCtx> ctx;
-            if (sel && sel->haveHello) {
-                const double tR = tRightOf(*sel, now), window = kWindows[g_windowIdx];
-                ctx.emplace(PaneCtx{*sel, snapOf(*sel, now, 0).f, now, window, tR, tR - window});
+            const bool tab = inHand && std::none_of(leaves.begin(), leaves.end(), [](const Node* l) { return l->kept; });
+            for (Node* l : leaves)
+                if (!l->moving && !l->kept) drawPane(*l);
+            if (g_pass == 1) {
+                if (inHand && !tab) drawSpot(g_hand.spot.rect(), true, g_hand.shown);
+                for (Node* l : leaves)
+                    if (l->moving) drawWhole(*l);
+                if (tab) drawSpot(g_hand.spot.rect(), false, g_hand.shown);
             }
-            for (Node* l : leaves) {
-                const R& r = l->r;
-                if (r.w < 60 || r.h < 40) continue;
-                const int pane = l->panes[l->active], tips = g_tipsShown;
-                if (pane == P_MACHINES) machinesPane(r, now, dt);
-                else if (!sel) continue;
-                else if (isList(pane)) listPane(*l, *sel, dt);
-                else if (!ctx) waitingPane(*sel, pane, r, l == largest);
-                else if (pane == P_CPU) cpuPane(*ctx, r);
-                else if (pane == P_CORES) coresPane(*ctx, r);
-                else if (pane == P_MEMORY) memoryPane(*ctx, r);
-                else if (pane == P_GPU) gpuPane(*ctx, r);
-                else if (pane == P_DISK) diskPane(*ctx, r);
-                else if (pane == P_NET) netPane(*ctx, r);
-                paneMenu(pane, r);
-                if (g_pass != 1 || (!ctx && !isList(pane) && pane != P_MACHINES)) continue;
-                noteUse(pane, r, g_tipsShown != tips, now);
-                // A click that is still here did nothing, unless it takes hold of a heading or only brought the window to the front.
-                if (!in.clicks.empty() && g_drag.kind == 0 && g_look.front && clicked(r)) usage::deadClick(viewOf(pane));
+            if (!inHand) {
+                g_block = modalOpen;
+                gaps(*g_root, cursor);
             }
-            g_block = modalOpen;
-            gaps(*g_root, cursor);
-            if (g_drag.kind == 3 && g_pass == 1) {
-                // The pane on the move: where it came from, where it would land, and a label at the pointer.
-                Dyn dyn;
-                cursor = 3;
-                Node* src = leafOf(g_drag.pane);
-                if (src) rfill(src->r, 12, col(pal::bg, 0.5f));
-                const Drop d = dropTarget(g_drag.pane, g_drag.group, in.mx, in.my);
-                std::wstring label;
-                if (g_drag.group && src) {
-                    for (int p : src->panes) label += (label.empty() ? L"" : L" + ") + std::wstring(kPaneName[p]);
-                } else {
-                    label = kPaneName[g_drag.pane];
-                }
-                if (d.side >= 0) {
-                    const R s{d.show.x + 2, d.show.y + 2, d.show.w - 4, d.show.h - 4};
-                    rfill(s, 11, acc(pal::cpu, 0.14f, 0.2f));
-                    rstroke(s, 11, acc(pal::cpu, 0.95f, 0.35f), 2.f);
-                    if (d.side == 4) label += L"  \x00B7  add as a tab";
-                    else if (d.side == 5) label += L"  \x00B7  swap places";
-                }
-                const float w = textW(F_BODY, label) + 20;
-                const R tag{std::clamp(in.mx + 14, 4.f, std::max(4.f, G.W - w - 4)), std::clamp(in.my + 16, 4.f, std::max(4.f, G.H - 30)), w, 24};
-                rfill(tag, 7, col(0x05060A, 0.94f));
-                rstroke(tag, 7, acc(pal::cpu, 0.6f, 0.2f));
-                text(tag.x + 10, tag.y + 3, F_BODY, col(pal::text), label);
-            }
+            if (g_drag.kind == 3) cursor = 3;
         }
         if (askUsage) {
-            g_block = modalOpen || g_drag.kind != 0;
+            g_block = modalOpen || g_drag.kind != 0 || inHand;
             const R bar{12, G.H - 12 - 48, G.W - 24, 48};
             rfill(bar, 12, col(pal::panel));
             rstroke(bar, 12, acc(pal::cpu, 0.45f, 0.15f));
@@ -4340,8 +4698,14 @@ static void drawFrame(double now, float dt) {
             if (button(details, L"What's collected")) g_modal.kind = M_USAGE;
         }
         if (showUpdate) {
-            g_block = modalOpen || g_drag.kind != 0;
+            g_block = modalOpen || g_drag.kind != 0 || inHand;
             updateBar({12, G.H - 12 - 48 - (askUsage ? 58.f : 0.f), G.W - 24, 48}, ust);
+        }
+        if (inHand && g_pass == 1) {
+            g_block = true;
+            drawLift(g_hand.leaf.at, false, g_hand.shown);
+            drawWhole(g_hand.leaf);
+            drawLift(g_hand.leaf.at, true, g_hand.shown);
         }
         drawTips();
         g_block = false;
@@ -4366,6 +4730,7 @@ static void drawFrame(double now, float dt) {
     g_prof[3] += (g_buildCount - g_prof[3]) * 0.05;
     g_buildAcc = 0;
     g_buildCount = 0;
+    g_reshapeAcc = 0;
 
     if (G.frame % 600 == 0) {
         for (auto it = g_graphs.begin(); it != g_graphs.end();)
@@ -5225,7 +5590,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CAPTURECHANGED: {
             if (reinterpret_cast<HWND>(lp) != hwnd) {
                 std::lock_guard<std::mutex> lk(g_inMu);
-                if (g_in.down) { g_in.down = false; g_in.ups++; }
+                if (g_in.down) { g_in.down = false; g_in.ups++; g_in.lost = true; }
             }
             return 0;
         }

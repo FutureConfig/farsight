@@ -61,9 +61,11 @@ missing: open it, and every machine is just *there*, moving.
   program. It says nothing until something is wrong; then the panel concerned
   gets an amber chip.
 - **Arranged your way.** Every pane can be dragged somewhere else by its
-  heading, resized by the gap beside it, hidden, or stacked with another as
-  tabs. Put the Files view under the machine list and keep Processes and Health
-  side by side; the arrangement scales with the window and is remembered.
+  heading, and the others make room as it goes, so you see the result before
+  you let go. Panes can also be resized by the gap between them, hidden, or
+  stacked as tabs. Put the Files view under the machine list and keep Processes
+  and Health side by side; the arrangement scales with the window and is
+  remembered.
 - **Built for HDR.** A native scRGB swap chain, not a web view. Graph lines climb
   into your display's headroom as load rises, and accent colours reach beyond
   sRGB. On an SDR display it simply looks sharp.
@@ -170,9 +172,9 @@ it are in **[docs/SETUP.md](docs/SETUP.md)**.
 | Remove a machine | hover its card and click **×**, or select it and press Delete; the app asks first |
 | Reconnect, choose SSH or WinRM, WinRM trust and sign-in | hover the card and click **…**, or right-click it |
 | See how a machine is connected | the **SSH** or **WinRM** tag on its card |
-| Move a pane | drag it by its heading. Drop it on the edge of another pane to sit beside it, on the middle to swap places, or on the edge of the window for a full row or column. Esc cancels |
+| Move a pane | drag it by its heading. The other panes make room as it goes and show what letting go would give: laid over another pane it trades places with it, further to the side or further down it sits beside or below it, and at the edge of the window it gets a full row or column. Esc, or letting go outside the window, puts it back |
 | Resize panes | drag the gap between them |
-| Show two lists at once | drag the **FILES**, **CONNECTIONS** or **HEALTH** title out of the list pane, for example to the bottom of the machine list; drag it back onto a list to make it a tab again |
+| Show two lists at once | drag the **FILES**, **CONNECTIONS** or **HEALTH** title out of the list pane, for example to the bottom of the machine list; drag it back onto the titles of a list to make it a tab again |
 | Hide a pane, or bring one back | right-click any pane, or **Settings** |
 | Go back to the original arrangement | **Settings**, then **Reset layout** |
 | Change the time window or sample rate | controls at the top right (30 s to 5 min, 2 to 20 Hz) |
