@@ -236,9 +236,7 @@ struct VolRow {
     uint64_t total = 0, free = 0;
 };
 
-struct Host;
-inline std::mutex g_mu;                              // guards all Host data below "guarded"
-inline std::vector<std::unique_ptr<Host>> g_hosts;   // guarded by g_mu
+inline std::mutex g_mu;                              // guards g_hosts, and all Host data below "guarded"
 inline std::atomic<int> g_intervalMs{100};
 inline bool g_demo = false;   // --demo: invented machines, nothing saved
 inline HANDLE g_job = nullptr;
@@ -663,6 +661,7 @@ struct Host {
         if (slowTh.joinable()) slowTh.join();
     }
 };
+inline std::vector<std::unique_ptr<Host>> g_hosts;   // guarded by g_mu
 
 // ------------------------------------------------------------ processes ----
 struct Child {

@@ -13,7 +13,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20%7C%20Server-0078D4?logo=windows11&logoColor=white" alt="Windows 10, 11 and Server">
-  <img src="https://img.shields.io/badge/C%2B%2B20-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++20, Win32 and Direct2D">
+  <img src="https://img.shields.io/badge/C%2B%2B23-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++23, Win32 and Direct2D">
   <img src="https://img.shields.io/badge/single%20exe-about%202.1%20MB-1FD5FF" alt="Single exe of about 2.1 MB">
   <img src="https://img.shields.io/badge/licence-MIT-6DFF45" alt="MIT licence">
 </p>
@@ -138,8 +138,9 @@ when there is a newer version and can [update itself](#updates).
 
 The exe is not code-signed yet, so Windows SmartScreen will warn the first time
 you run it (*More info*, then *Run anyway*). If you would rather not trust a
-download, build it yourself: with the MSVC C++ build tools (Visual Studio 2022
-or the standalone Build Tools) and a Windows 10/11 SDK installed,
+download, build it yourself: with the MSVC C++ build tools, 14.52 or later
+(Visual Studio 2026 or its standalone Build Tools), and the Windows SDK,
+10.0.28000 or later, installed,
 
 ```powershell
 git clone https://github.com/FutureConfig/farsight.git
