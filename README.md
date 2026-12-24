@@ -425,6 +425,9 @@ instead. That is a copy in a folder it cannot write to, such as Program Files
 without administrator rights, or one built from source, which is yours to
 rebuild.
 
+Versions before 0.5.0 cannot update themselves: download the latest release by
+hand once.
+
 **Settings**, then **Updates**, has the switch for the daily check, **Check
 now** and a link to every release. With the switch off, Farsight asks only when
 you click **Check now**, and so does the demo. Where it asks is not in the code:
@@ -549,11 +552,6 @@ What has not, yet:
   reports, not yet on a real one. `farsight-agent.exe --raidparse <file>` shows
   what Farsight makes of a saved `rcadm -M -qa` report; if it gets yours wrong,
   that file is what a bug report needs (it contains drive serial numbers).
-- **An update from one real release to the next.** The check, the download,
-  each refusal, and the swap and restart were run between two test builds
-  against a stand-in for GitHub on the same PC; the check alone was also made
-  against GitHub itself. Releases from before updates were added cannot update
-  themselves: download the first one that can by hand.
 - **Usage statistics over time.** What is sent, the two switches and the log
   were checked against a stand-in on the same PC, and a test session of an
   earlier version was sent to Aptabase and shown there. The end of a day, a PC
