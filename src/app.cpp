@@ -17,7 +17,7 @@
 #include <d3d11.h>
 #include <dwmapi.h>
 #include <dwrite_3.h>
-#include <dxgi1_6.h>
+#include <dxgi1_7.h>
 #include <wincred.h>
 #include <wincrypt.h>
 #include <wrl/client.h>
@@ -105,7 +105,7 @@ static struct Gfx {
     ComPtr<ID2D1Bitmap1> scene;    // the UI, in units where 1.0 = SDR white
     ComPtr<ID2D1Bitmap1> layer;    // cached static part of the UI (see "two-layer drawing")
     ComPtr<ID2D1Effect> toDisplay; // scales the scene to the display's SDR white level
-    ComPtr<IDWriteFactory> dw;
+    ComPtr<IDWriteFactory3> dw;
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<ID2D1StrokeStyle> round;
     ComPtr<IDWriteTextFormat> fonts[F_COUNT];
@@ -117,6 +117,20 @@ static struct Gfx {
     uint32_t theme = 1;     // bumped when colours must be rebuilt
     uint32_t frame = 0;
 } G;
+
+// Direct2D, DirectWrite and DXGI are part of Windows, so which versions there
+// are depends on the PC. This asks for each version of an interface in turn,
+// the latest first, down to the one the code needs.
+template <class... Newer, class Need, class Make>
+static bool newest(ComPtr<Need>& out, Make make) {
+    auto ask = [&]<class T>(T*) {
+        ComPtr<T> got;
+        if (FAILED(make(IID_PPV_ARGS(&got)))) return false;
+        out = got;
+        return true;
+    };
+    return (ask(static_cast<Newer*>(nullptr)) || ... || ask(static_cast<Need*>(nullptr)));
+}
 
 static float g_sdr = 1;        // scRGB value of SDR reference white (applied when the scene is composited)
 static float g_boostMax = 1;   // HDR headroom multiple available to accents
@@ -394,7 +408,8 @@ static void detectHdr() {
     bool hdr = false;
     float maxNits = 80, sdr = 80;
     ComPtr<IDXGIFactory1> f;
-    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) {
+    if (newest<IDXGIFactory8, IDXGIFactory7, IDXGIFactory6>(
+            f, [](REFIID id, void** p) { return CreateDXGIFactory2(0, id, p); })) {
         long best = -1;
         ComPtr<IDXGIAdapter1> a;
         for (UINT ai = 0; f->EnumAdapters1(ai, &a) == S_OK; ai++) {
@@ -506,14 +521,20 @@ static bool createFonts() {
 }
 
 static bool createDevice() {
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    D3D_FEATURE_LEVEL fl;
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION,
-                                   &G.d3d, &fl, &G.d3dCtx);
-    if (FAILED(hr))
-        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &G.d3d,
-                               &fl, &G.d3dCtx);
-    if (FAILED(hr)) return false;
+    // Without a list, Direct3D stops at feature level 11.0 whatever the graphics chip can do.
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1,
+                                        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+                                        D3D_FEATURE_LEVEL_9_3,  D3D_FEATURE_LEVEL_9_2,  D3D_FEATURE_LEVEL_9_1};
+    auto make = [&](D3D_DRIVER_TYPE type) {
+        const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        HRESULT hr = D3D11CreateDevice(nullptr, type, nullptr, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                                       &G.d3d, nullptr, &G.d3dCtx);
+        if (hr == E_INVALIDARG)   // a Windows that doesn't know one of the levels turns down the whole list
+            hr = D3D11CreateDevice(nullptr, type, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &G.d3d, nullptr,
+                                   &G.d3dCtx);
+        return hr;
+    };
+    if (FAILED(make(D3D_DRIVER_TYPE_HARDWARE)) && FAILED(make(D3D_DRIVER_TYPE_WARP))) return false;
 
     ComPtr<IDXGIDevice1> dxgiDev;
     ComPtr<IDXGIAdapter> adapter;
@@ -546,9 +567,9 @@ static bool createDevice() {
     G.sc->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
 
     D2D1_FACTORY_OPTIONS opts{};
-    if (!G.factory &&
-        FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &opts,
-                                 reinterpret_cast<void**>(G.factory.GetAddressOf()))))
+    if (!G.factory && !newest<ID2D1Factory8, ID2D1Factory7>(G.factory, [&](REFIID id, void** p) {
+            return D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, id, &opts, p);
+        }))
         return false;
     ComPtr<ID2D1DeviceContext> dc0;
     if (FAILED(G.factory->CreateDevice(dxgiDev.Get(), &G.dev)) ||
@@ -561,18 +582,21 @@ static bool createDevice() {
                                         D2D1_LINE_JOIN_ROUND),
             nullptr, 0, &G.round);
     if (!G.dw) {
-        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                       reinterpret_cast<IUnknown**>(G.dw.GetAddressOf()))))
+        if (!newest<IDWriteFactory8, IDWriteFactory7, IDWriteFactory6>(G.dw, [](REFIID id, void** p) {
+                return DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, id, reinterpret_cast<IUnknown**>(p));
+            }))
             return false;
         if (!createFonts()) return false;
     }
     // The target is linear light, so glyph coverage should blend as-is. For a
     // floating-point target that is gamma 2.2 and no contrast boost (measured:
     // with gamma 1, a pixel that a white letter covers by half gets a third of
-    // its light, and thin strokes look ragged).
-    ComPtr<IDWriteRenderingParams> rp;
-    if (SUCCEEDED(G.dw->CreateCustomRenderingParams(2.2f, 0.0f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT,
-                                                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &rp)))
+    // its light, and thin strokes look ragged). The 1 is Windows' usual contrast
+    // for greyscale text, as it was when this was measured.
+    ComPtr<IDWriteRenderingParams3> rp;
+    if (SUCCEEDED(G.dw->CreateCustomRenderingParams(2.2f, 0.0f, 1.0f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT,
+                                                    DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                                                    DWRITE_GRID_FIT_MODE_DEFAULT, &rp)))
         G.dc->SetTextRenderingParams(rp.Get());
     G.dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     if (FAILED(G.dc->CreateEffect(CLSID_D2D1ColorMatrix, &G.toDisplay))) return false;

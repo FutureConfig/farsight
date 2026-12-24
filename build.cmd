@@ -1,6 +1,6 @@
 @echo off
 rem Builds build\farsight-agent.exe and build\farsight.exe (agent embedded).
-rem Needs the MSVC C++ build tools (VS 2022 or Build Tools) and a Windows SDK.
+rem Needs the MSVC C++ build tools, 14.52 or later (VS 2026 or its Build Tools), and the Windows SDK, 10.0.28000 or later.
 rem   build.cmd          build everything
 rem   build.cmd agent    build only the agent
 rem   build.cmd dev      build the viewer as farsight-dev.exe (leaves a running farsight.exe alone)
@@ -16,7 +16,7 @@ pushd "%VSINST%"
 for /f "usebackq delims=" %%i in (`.\vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2^>nul`) do set "VCVARS=%%i\VC\Auxiliary\Build\vcvars64.bat"
 popd
 :novswhere
-if not defined VCVARS set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VCVARS%" goto :notools
 call "%VCVARS%" >nul 2>&1 || exit /b 1
 goto :build
@@ -25,9 +25,18 @@ goto :build
 echo Could not find vcvars64.bat - install the MSVC C++ build tools.
 exit /b 1
 
+:oldtools
+echo This needs MSVC 14.52 and the Windows SDK 10.0.28000, or later. Found: %TOOLS%
+exit /b 1
+
 :build
+rem An older compiler only warns that it doesn't know /std:c++23, and then fails on the code.
+set "TOOLS=MSVC %VCToolsVersion%, Windows SDK %WindowsSDKVersion:\=%"
+if "%VCToolsVersion%" LSS "14.52" goto :oldtools
+if "%WindowsSDKVersion%" LSS "10.0.28000" goto :oldtools
+echo == %TOOLS%
 if not exist build mkdir build
-set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W3 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /Fobuild\ /Fdbuild\
+set CFLAGS=/nologo /std:c++23 /utf-8 /EHsc /O2 /MT /W3 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /Fobuild\ /Fdbuild\
 
 echo == agent
 cl %CFLAGS% src\agent.cpp src\collector.cpp src\iotrace.cpp src\health.cpp /Fe:build\farsight-agent.exe ^
