@@ -93,7 +93,7 @@ says what it was sorted by for most of the time (`sorted_by`):
   `processes_by_memory`, `processes_by_gpu`, `processes_by_disk_io`,
   `processes_by_network`, `processes_by_video_memory`
 - `files_by_name`, `files_by_process`, `files_by_read`, `files_by_write`,
-  `files_by_rate`, `files_as_listed`
+  `files_by_rate`, `files_by_disk`, `files_by_controller`, `files_as_listed`
 - `connections_by_process`, `connections_by_address`,
   `connections_by_local_port`, `connections_by_rate`, `connections_as_listed`
 - `listening_by_process`, `listening_by_protocol`, `listening_by_port`,

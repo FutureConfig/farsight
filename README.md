@@ -14,7 +14,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20%7C%20Server-0078D4?logo=windows11&logoColor=white" alt="Windows 10, 11 and Server">
   <img src="https://img.shields.io/badge/C%2B%2B23-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++23, Win32 and Direct2D">
-  <img src="https://img.shields.io/badge/single%20exe-about%202.1%20MB-1FD5FF" alt="Single exe of about 2.1 MB">
+  <img src="https://img.shields.io/badge/single%20exe-about%202.2%20MB-1FD5FF" alt="Single exe of about 2.2 MB">
   <img src="https://img.shields.io/badge/licence-MIT-6DFF45" alt="MIT licence">
 </p>
 
@@ -36,15 +36,17 @@ missing: open it, and every machine is just *there*, moving.
   them. Per-core CPU comes from cycle counters, so it is exact at that rate
   rather than quantised to the scheduler tick.
 - **Nothing installed on the machines you watch.** No service, no open port, no
-  tray icon. A 450 KB helper is copied to `%TEMP%` over SSH on first connect,
+  tray icon. A 660 KB helper is copied to `%TEMP%` over SSH on first connect,
   runs only while you are watching, and exits the moment you stop.
 - **The GPU, properly.** Load, VRAM and temperature for every adapter, with a
   separate line for each kind of work: 3D, compute, video decode, video encode,
   copy. You can see at a glance that the encoder is busy but 3D is idle.
 - **Who is using the disk and the network.** A Files view lists the files each
-  disk is reading and writing right now, and the process list has separate
-  columns for file I/O and network traffic, so "what is hammering the drive?"
-  and "what is uploading?" have one-glance answers.
+  disk is reading and writing right now. Sort it by disk or by controller, and
+  the one that is saturated comes first, with the files that keep it busy under
+  it. The process list has separate columns for file I/O and network traffic,
+  so "what is hammering the drive?" and "what is uploading?" have one-glance
+  answers.
 - **Who it is talking to.** A Connections view lists every open TCP connection
   and every listening port with the program that owns it, whether a port
   answers on any address or only on the machine itself, and how much each
@@ -71,7 +73,7 @@ missing: open it, and every machine is just *there*, moving.
   sRGB. On an SDR display it simply looks sharp.
 - **Smooth, and cheap.** Graphs scroll at your monitor's refresh rate from cached
   GPU geometry, for a fraction of a millisecond of CPU per frame.
-- **Small.** One executable of about 2.1 MB. No installer and no runtime, and it
+- **Small.** One executable of about 2.2 MB. No installer and no runtime, and it
   [updates itself](#updates) when you say so.
   [Usage statistics](#usage-statistics) are anonymous, and you can switch them off.
 
@@ -86,11 +88,11 @@ No second PC handy? Demo mode fills the app with four invented machines:
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshot-forge.png" alt="A 64-thread workstation with two GPUs under compute load"></td>
-    <td width="50%"><img src="docs/screenshot-files.png" alt="A file server with the Files view open: each file being read or written, the process responsible, and read and write rates"></td>
+    <td width="50%"><img src="docs/screenshot-files.png" alt="A file server with the Files view sorted by disk. Disk 3 comes first, in amber: 100% active, 176 ms response. Under each disk are the files being read or written there, the process responsible, and read and write rates"></td>
   </tr>
   <tr>
     <td align="center"><sub>64 threads, each with its own graph, and two GPUs side by side</sub></td>
-    <td align="center"><sub>The Files view: what the disks are reading and writing</sub></td>
+    <td align="center"><sub>The Files view, sorted by disk: the saturated one first, and what keeps it busy</sub></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshot-connections.png" alt="A file server with the Connections view open: each open connection with the process that owns it, the remote address and port, the local port and how much it is carrying"></td>
@@ -185,8 +187,9 @@ it are in **[docs/SETUP.md](docs/SETUP.md)**.
 | Sort processes | click a column header; wheel to scroll |
 | See what a process is | rest the pointer on its row: command line, account, when it started and what started it, the services it hosts, its connections. A `svchost.exe` row names its service beside it |
 | See which process holds the video memory | sort by the **VRAM** column. In a narrow pane the least useful columns give way, and their figures move to the row's tooltip |
-| See which files the disks are busy with | click **FILES** beside **PROCESSES**; hover a row for the full path |
-| Sort the files | click a column header; a third click goes back to the busiest lately first |
+| See which files the disks are busy with | click **FILES** beside **PROCESSES**; hover a row for the full path and the disk it is on |
+| Find a saturated disk or controller | in the Files view, sort by **Disk** or **Controller**: the hardest-working one comes first, with the files that keep it busy under it. Its bar turns amber at 90%; hover its heading for all the figures |
+| Sort the files | click a column header; a third click, or **Activity**, goes back to the busiest lately first |
 | See who is using the network | sort by the **Net** column |
 | See what a machine is connected to | click **CONNECTIONS**: each open connection with its process, busiest first. Hover a row for both ends and the process; right-click to end the process |
 | See what a machine answers on | **CONNECTIONS**, then **Listening**: each port with its process, and whether it answers on any address or only on the machine itself |
@@ -212,6 +215,17 @@ processes that belong to Windows or to another user. The connections and
 listening ports themselves do not.
 Remote machines set up the usual way already have it. For this PC, Farsight
 offers **Restart as administrator**; without it everything else works as before.
+
+Sorted by disk, a heading in the Files view says how much of the time that disk
+is working, how long a transfer takes on it, and what its files add up to. A
+hard drive that is active all the time is saturated. A fast SSD can be and
+still have room, so go by its response time as well. The shading behind a file
+is its share of the disk's load, counted in time rather than bytes: small
+scattered transfers can keep a hard drive busier than one large file does. A
+file on a striped or mirrored volume stands under each of its disks. Sorted by
+controller, a heading gives the average over its disks, because Windows does
+not time the controller itself, and how much of the controller's PCIe link they
+take up, where that is known.
 
 In the Health view a green row is fine. Amber is worth a look. Some amber rows
 may be deliberate or harmless: memory below its rated speed, a network adapter
@@ -255,7 +269,7 @@ flowchart LR
     end
     subgraph them["Each watched PC"]
         S["OpenSSH server or WinRM<br/>(both ship with Windows)"]
-        A["farsight-agent.exe<br/>450 KB, in %TEMP%,<br/>alive only for the session"]
+        A["farsight-agent.exe<br/>660 KB, in %TEMP%,<br/>alive only for the session"]
         S --> A
     end
     V -- "ssh / PowerShell remoting" --> S
@@ -292,7 +306,8 @@ as `ssh:name` or `winrm:name`.
 | Connections and listening ports | `GetExtendedTcpTable`, `GetExtendedUdpTable`, every two seconds | needs no special rights. A UDP row is a port a program has bound. Windows lists the two ends of a connection, not which of them opened it |
 | Traffic per connection | kernel event trace (the addresses and ports on each TCP and UDP send and receive) | needs an administrator token. UDP traffic is totalled per program and port |
 | Network per process | kernel event trace (TCP and UDP send and receive) | needs an administrator token; bytes sent plus received, loopback included |
-| Files | kernel event trace (disk transfers, with file names) | needs an administrator token. These are transfers that reached a physical disk, credited to the process whose thread issued them. Windows writes cached data out later from the System process, and reads ahead from it, so System appears here for work done on other programs' behalf, exactly as in Resource Monitor; the file name tells you whose it is. Reads served from the cache never reach a disk and are not listed |
+| Files | kernel event trace (disk transfers, with file names) | needs an administrator token. These are transfers that reached a physical disk, credited to the process whose thread issued them. The trace also says which disk each one went to and how long it took; a file's share of a disk's load is its part of that time. Listed are the 48 files that moved the most and the 12 that took the most time on each disk; the rest is added up by process, and shown when you sort by disk or by controller. Windows writes cached data out later from the System process, and reads ahead from it, so System appears here for work done on other programs' behalf, exactly as in Resource Monitor; the file name tells you whose it is. Reads served from the cache never reach a disk and are not listed |
+| Controllers | the device tree and each controller's current PCIe link (`CM_Get_Parent`, `DEVPKEY_PciDevice_*`), read once per connection | the nearest storage controller above a disk; for a USB drive, the USB controller. The share of the link is what its disks move in the busier direction, set against what the link carries once encoding and packet headers are taken off. It is left out for USB controllers, and where the link Windows reports is not a real one: on parts built into an AMD processor or chipset, and in virtual machines |
 | USB traffic | the same session, with the USB host controller extension's provider (`Microsoft-Windows-USB-UCX`): the device and size of each finished bulk, interrupt and isochronous transfer | needs an administrator token. Bytes each device moved, each way, over the last few seconds; a hub's figure is everything below it. Control transfers (setup and status requests) are left out. USB 3 controllers only, which every PC since about 2012 has |
 
 A full sample costs the watched machine about 2 ms, so even 20 Hz is a few
@@ -377,15 +392,15 @@ A tool that copies a program to other computers should be plain about it.
   minutes and reads what it prints. On every other machine it is never run,
   and nothing else on any machine is ever started.
 - **While it runs as an administrator**, the agent also starts a Windows event
-  trace session named `Farsight-IO-<pid>` (disk transfers, file names, TCP/UDP
-  byte counts with the addresses and ports at each end, thread start and exit,
-  and the size of each USB transfer with the device it was for). That is where
-  the Files view, the Net column, each connection's traffic and USB traffic
-  come from. Nothing is written to disk and no file, packet or USB data is
-  read. The session is stopped when the agent exits. If the agent
-  is killed instead, the session stays until the next Farsight session on that
-  PC (which stops leftovers) or a reboot; `logman stop Farsight-IO-<pid> -ets`
-  ends it by hand.
+  trace session named `Farsight-IO-<pid>` (disk transfers with the disk, size
+  and duration of each, file names, TCP/UDP byte counts with the addresses and
+  ports at each end, thread start and exit, and the size of each USB transfer
+  with the device it was for). That is where the Files view, the Net column,
+  each connection's traffic and USB traffic come from. Nothing is written to
+  disk and no file, packet or USB data is read. The session is stopped when the
+  agent exits. If the agent is killed instead, the session stays until the next
+  Farsight session on that PC (which stops leftovers) or a reboot;
+  `logman stop Farsight-IO-<pid> -ets` ends it by hand.
 - **To get in:** the setup command adds one line (your public key) to that PC's
   `administrators_authorized_keys`, or turns on PowerShell remoting. Both are
   reversible; `setup/Enable-FarsightTarget.ps1 -Undo` does it.
@@ -534,8 +549,18 @@ Farsight is young. What has been exercised on real hardware:
   status reply to each request, and nothing else; the drive's line and the
   Traffic line showed 17.8 MB/s, 45% of its USB 2 link, and the dock held to
   USB 2 was said to have carried almost nothing meanwhile.
+- On the same PC, as an administrator: the Files view by disk and by
+  controller. While a test program read small pieces from all over one file and
+  wrote two others at a set pace, the files it wrote showed the pace they were
+  set to, and the disk's heading agreed with the disk graph. The small reads
+  came first: fewer bytes than the writes, but 95% of the disk's load.
 
 What has not, yet:
+
+- **The Files view with several disks busy at once, or one that is truly
+  saturated.** That has only been drawn from invented machines, and the adding
+  up checked with made-up transfers. The same goes for keeping the name of a
+  file that is deleted right after it was written.
 
 - **The new readings over SSH and WinRM**, and a device with a problem code:
   those have only been drawn from invented machines.
@@ -561,9 +586,9 @@ What has not, yet:
 - **Clear standby on a real machine.** The button, the dialog and the readout
   are tested against invented machines, and real ones report that they allow
   it; the call itself has not been made on one.
-- **Restart as administrator**, and the Files view for the PC Farsight itself
-  runs on. The same code runs on remote machines; the elevated local path has
-  not been exercised.
+- **Restart as administrator**, the button. What it leads to, the Files view
+  for the PC Farsight itself runs on, has been seen working in a copy started
+  as an administrator by other means.
 - **A complete WinRM session against a real machine.** The viewer side of that
   path is tested against a local stand-in; the remoting script, the TrustedHosts
   prompt, the sign-in dialog and `Enable-FarsightTarget.ps1` are syntax-checked
@@ -571,8 +596,10 @@ What has not, yet:
   goes.
 - Non-NVIDIA discrete GPUs, more than two GPUs, ARM64 targets.
 
-Known gaps: the disk and network graphs are totals (the busiest disk is named),
-and disk work Windows does later on a program's behalf is listed under System.
+Known gaps: the disk and network graphs are totals (the busiest disk is named);
+disk work Windows does later on a program's behalf is listed under System; and a
+disk plugged in while Farsight is watching has its files listed, but not how
+busy it is until Farsight connects again.
 
 Not in the Health view: the adapter error counts are what the driver reports
 to Windows, not the physical-layer counters (CRC and symbol errors, cable

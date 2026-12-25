@@ -34,7 +34,9 @@ const ULONGLONG kUcxKeywords = 0x1 | 0x40 | 0x8000;
 const USHORT kUcxEvents[] = {3, 5, 8, 14, 15, 27, 31};
 
 const wchar_t kPrefix[] = L"Farsight-IO-";
-const size_t kMaxFiles = 48;      // files reported per window
+const size_t kMaxFiles = 48;      // files reported per window: the ones that moved the most,
+const size_t kMaxPerDisk = 12;    // and these many from every disk
+const size_t kMaxRest = 6;        // processes per disk whose other files are added up separately
 const size_t kMaxNames = 400000;  // file names remembered before starting over
 
 struct Props {
@@ -175,16 +177,27 @@ struct NameStore {
     }
 };
 
+// A file with transfers in the current window. One that is closed for good before the window is over (a temporary
+// file, deleted) keeps its name until then, and stays apart from the next file Windows puts at the same address.
+struct FileInUse {
+    uint64_t object;
+    bool closed = false;
+    std::string path;   // once it is closed
+};
 struct FileKey {
     uint32_t pid;
-    uint64_t file;
-    bool operator==(const FileKey& o) const { return pid == o.pid && file == o.file; }
+    int disk;
+    uint32_t file;   // place in Impl::inUse
+    bool operator==(const FileKey&) const = default;
 };
 struct FileKeyHash {
-    size_t operator()(const FileKey& k) const { return std::hash<uint64_t>()(k.file * 0x9E3779B97F4A7C15ull ^ k.pid); }
+    size_t operator()(const FileKey& k) const {
+        return std::hash<uint64_t>()((uint64_t(k.file) << 32 | k.pid) ^ uint64_t(uint32_t(k.disk)) << 20);
+    }
 };
 struct Rw {
     uint64_t read = 0, written = 0;
+    uint64_t ticks = 0;   // how long the transfers took, added up
 };
 
 // Who is talking to whom, as a map key: protocol, family, both ports, both addresses.
@@ -216,11 +229,13 @@ struct IoTrace::Impl {
     std::unordered_map<uint32_t, uint32_t> threads;    // thread id -> process id
     std::unordered_map<uint32_t, IoProc> procs;
     std::unordered_map<FileKey, Rw, FileKeyHash> files;
+    std::vector<FileInUse> inUse;
+    std::unordered_map<uint64_t, uint32_t> inUseAt;    // file object -> its place there, while it is open
     std::unordered_map<ConnKey, IoConn, ConnKeyHash> conns;
     int64_t winStart = 0;
     std::vector<std::pair<std::string, std::string>> devices;   // "\Device\HarddiskVolume3" -> "C:"
     int64_t devicesAt = 0;
-    int diskTid = -2, diskSize = 8, diskFile = 24;   // payload offsets; -2 = not worked out yet
+    int diskTid = -2, diskSize = 8, diskFile = 24, diskNumber = 0, diskTime = 40;   // payload offsets; -2 = not worked out yet
     Counters cnt;
     bool sawEvent = false;
     std::unordered_map<uint64_t, std::string> usbCtrls;   // USB controller -> "<PCI bus>.<device>.<function>"
@@ -286,13 +301,15 @@ struct IoTrace::Impl {
         auto* info = reinterpret_cast<TRACE_EVENT_INFO*>(buf.data());
         if (TdhGetEventInformation(r, 0, nullptr, info, &size) != ERROR_SUCCESS) return;
         const int ptr = (r->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) ? 4 : 8;
-        int off = 0, tid = -1, sz = -1, file = -1;
+        int off = 0, tid = -1, sz = -1, file = -1, number = -1, time = -1;
         for (ULONG i = 0; i < info->TopLevelPropertyCount; i++) {
             const EVENT_PROPERTY_INFO& p = info->EventPropertyInfoArray[i];
             const wchar_t* nm = reinterpret_cast<const wchar_t*>(buf.data() + p.NameOffset);
             if (!_wcsicmp(nm, L"IssuingThreadId")) tid = off;
             else if (!_wcsicmp(nm, L"TransferSize")) sz = off;
             else if (!_wcsicmp(nm, L"FileObject")) file = off;
+            else if (!_wcsicmp(nm, L"DiskNumber")) number = off;
+            else if (!_wcsicmp(nm, L"HighResResponseTime")) time = off;
             if (p.Flags & (PropertyStruct | PropertyParamLength | PropertyParamCount)) break;
             int w = 0;
             switch (p.nonStructType.InType) {
@@ -310,6 +327,8 @@ struct IoTrace::Impl {
         diskSize = sz;
         diskFile = file;
         diskTid = tid >= 0 && tid + 4 <= r->UserDataLength ? tid : -1;
+        diskNumber = number >= 0 && number + 4 <= r->UserDataLength ? number : -1;
+        diskTime = time >= 0 && time + 8 <= r->UserDataLength ? time : -1;
         cnt.tdh = true;
     }
 
@@ -334,31 +353,89 @@ struct IoTrace::Impl {
         const NameStore::Entry* e = older.find(file);
         return e ? older.path(*e) : std::string();
     }
+    bool named(const FileInUse& f) const { return f.closed ? !f.path.empty() : named(f.object); }
+    std::string nameOf(const FileInUse& f) const { return f.closed ? f.path : nameOf(f.object); }
+
+    // The files that moved the most, and from every disk the ones that took most of its time, so that a slow
+    // disk's files are not crowded out by a fast one's. The rest is added up by disk and process.
+    void listFiles(std::vector<IoFile>& out) {
+        struct One {
+            FileKey key;
+            Rw rw;
+            bool named, keep;
+        };
+        std::vector<One> all;
+        all.reserve(files.size());
+        for (auto& kv : files) all.push_back({kv.first, kv.second, named(inUse[kv.first.file]), false});
+        std::sort(all.begin(), all.end(), [](const One& a, const One& b) { return a.key.disk < b.key.disk; });
+
+        std::vector<One*> some;
+        auto keepMost = [&some](size_t most, auto weight) {
+            const size_t n = std::min(most, some.size());
+            std::partial_sort(some.begin(), some.begin() + n, some.end(), [&](const One* a, const One* b) { return weight(*a) > weight(*b); });
+            for (size_t i = 0; i < n; i++) some[i]->keep = true;
+        };
+        auto fill = [this](IoFile& f, const One& o) {
+            f.pid = o.key.pid;
+            f.disk = o.key.disk;
+            f.read += o.rw.read;
+            f.written += o.rw.written;
+            f.busy += double(o.rw.ticks) / double(freq);
+        };
+        for (One& o : all)
+            if (o.named) some.push_back(&o);
+        keepMost(kMaxFiles, [](const One& o) { return o.rw.read + o.rw.written; });
+
+        std::vector<IoFile> rest;
+        for (size_t a = 0, b = 0; a < all.size(); a = b) {
+            some.clear();
+            for (b = a; b < all.size() && all[b].key.disk == all[a].key.disk; b++)
+                if (all[b].named) some.push_back(&all[b]);
+            keepMost(kMaxPerDisk, [](const One& o) { return o.rw.ticks; });
+            std::unordered_map<uint64_t, IoFile> left;   // by process, those with a name apart from those without
+            for (size_t i = a; i < b; i++) {
+                const One& o = all[i];
+                if (o.keep) continue;
+                IoFile& f = left[uint64_t(o.key.pid) << 1 | (o.named ? 1 : 0)];
+                fill(f, o);
+                f.more += o.named;
+            }
+            std::vector<IoFile> most;
+            for (auto& kv : left) most.push_back(std::move(kv.second));
+            std::sort(most.begin(), most.end(), [](const IoFile& x, const IoFile& y) { return x.busy > y.busy; });
+            for (size_t i = kMaxRest + 1; i < most.size(); i++) {   // more processes than that: the others together
+                IoFile& f = most[kMaxRest];
+                f.pid = IoFile::Several;
+                f.more += most[i].more;
+                f.read += most[i].read;
+                f.written += most[i].written;
+                f.busy += most[i].busy;
+            }
+            if (most.size() > kMaxRest + 1) most.resize(kMaxRest + 1);
+            rest.insert(rest.end(), most.begin(), most.end());
+        }
+        for (const One& o : all) {
+            if (!o.keep) continue;
+            IoFile f;
+            fill(f, o);
+            f.path = dosPath(nameOf(inUse[o.key.file]));
+            out.push_back(std::move(f));
+        }
+        std::sort(out.begin(), out.end(), [](const IoFile& a, const IoFile& b) { return a.read + a.written > b.read + b.written; });
+        out.insert(out.end(), rest.begin(), rest.end());
+    }
 
     void publish() {
         IoWindow w;
         w.seconds = 1.0;
         w.procs = std::move(procs);
-        std::vector<std::pair<FileKey, Rw>> top;
-        top.reserve(files.size());
-        for (auto& kv : files)
-            if (named(kv.first.file)) top.push_back(kv);   // the few without a name say nothing useful
-        size_t keep = std::min(kMaxFiles, top.size());
-        std::partial_sort(top.begin(), top.begin() + keep, top.end(), [](const auto& a, const auto& b) {
-            return a.second.read + a.second.written > b.second.read + b.second.written;
-        });
-        for (size_t i = 0; i < keep; i++) {
-            IoFile f;
-            f.pid = top[i].first.pid;
-            f.read = top[i].second.read;
-            f.written = top[i].second.written;
-            f.path = dosPath(nameOf(top[i].first.file));
-            w.files.push_back(std::move(f));
-        }
+        listFiles(w.files);
         w.conns.reserve(conns.size());
         for (auto& kv : conns) w.conns.push_back(kv.second);
         procs.clear();
         files.clear();
+        inUse.clear();
+        inUseAt.clear();
         conns.clear();
         cnt.nameMap = names.size() + older.entries.size();
         cnt.threadMap = threads.size();
@@ -483,8 +560,11 @@ struct IoTrace::Impl {
             uint32_t pid = diskTid >= 0 ? pidOfThread(u32(diskTid)) : 0;
             if (!pid && r->EventHeader.ProcessId != 0xFFFFFFFF) pid = r->EventHeader.ProcessId;
             uint64_t file = u64(diskFile);
-            Rw& rw = files[FileKey{pid, file}];
+            const auto [at, added] = inUseAt.try_emplace(file, static_cast<uint32_t>(inUse.size()));
+            if (added) inUse.push_back({file});
+            Rw& rw = files[FileKey{pid, diskNumber >= 0 ? static_cast<int>(u32(diskNumber)) : -1, at->second}];
             (op == 10 ? rw.read : rw.written) += u32(diskSize);
+            rw.ticks += u64(diskTime);
             if (!named(file)) cnt.unnamedDisk++;
         } else if (IsEqualGUID(g, kFileIo)) {
             uint64_t key;
@@ -495,8 +575,15 @@ struct IoTrace::Impl {
                 names[key] = std::move(path);
                 cnt.names++;
             } else if (op == 35) {   // closed for good
-                names.erase(u64(0));
-                older.erase(u64(0));
+                key = u64(0);
+                if (auto at = inUseAt.find(key); at != inUseAt.end()) {
+                    FileInUse& f = inUse[at->second];
+                    f.path = nameOf(key);
+                    f.closed = true;
+                    inUseAt.erase(at);
+                }
+                names.erase(key);
+                older.erase(key);
             }
         } else if (IsEqualGUID(g, kTcpIp) || IsEqualGUID(g, kUdpIp)) {
             // Payload starts with the owning process and the byte count.

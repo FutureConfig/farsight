@@ -15,9 +15,15 @@ struct IoProc {
     uint32_t retransmits = 0;                // TCP segments sent again
 };
 
+// What one process moved to or from one file on one disk; or, without a path,
+// what it moved there besides the files that are listed.
 struct IoFile {
-    uint32_t pid = 0;                 // the process whose thread asked for the transfer
-    uint64_t read = 0, written = 0;   // bytes that actually went to or from a disk
+    static constexpr uint32_t Several = 0xFFFFFFFF;
+    uint32_t pid = 0;                 // the process whose thread asked for the transfer; Several for the sum of a number of them
+    int disk = -1;                    // as in \\.\PhysicalDriveN, -1 when the trace does not say
+    uint32_t more = 0;                // without a path: how many files, 0 = transfers that belong to none
+    uint64_t read = 0, written = 0;   // bytes that actually went to or from the disk
+    double busy = 0;                  // how many of these transfers were under way, on average
     std::string path;
 };
 
@@ -43,7 +49,7 @@ struct IoWindow {
     uint64_t seq = 0;       // 0 = nothing measured yet
     double seconds = 1;
     std::unordered_map<uint32_t, IoProc> procs;
-    std::vector<IoFile> files;   // busiest first, capped
+    std::vector<IoFile> files;   // busiest first, capped; then, without a path, what that leaves out
     std::vector<IoConn> conns;   // every conversation that carried anything, capped
 };
 

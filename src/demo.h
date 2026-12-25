@@ -40,8 +40,13 @@ struct Proc {
     double gpu;        // percent, before noise
     double ioMb;       // MB/s, before noise
     double netMb = 0;  // MB/s, before noise
-    // Files it is reading ('<') or writing ('>'), written with forward slashes.
+    // Files it is reading ('<') or writing ('>'), written with forward slashes. A drive alone: no file in particular.
     std::vector<const char*> files = {};
+    int others = 0;    // how many small files it is busy with besides
+};
+struct Disk {
+    const char* name;
+    int controller;
 };
 struct Profile {
     const char* host;
@@ -50,7 +55,8 @@ struct Profile {
     int cores, threads;
     double ramGb;
     std::vector<Gpu> gpus;
-    std::vector<const char*> disks;
+    std::vector<Disk> disks;   // the system drive, then the ones that hold everything else
+    std::vector<proto::ControllerInfo> controllers;
     std::vector<std::pair<const char*, double>> vols;   // name, size in GB
     std::vector<Proc> procs;
     int background;   // how many small system processes pad the list
@@ -66,12 +72,14 @@ inline const std::vector<Profile>& profiles() {
     static const std::vector<Profile> p = {
         {"ATLAS", "Windows 11 Pro 25H2 (26200)", "AMD Ryzen 9 9950X 16-Core Processor", 16, 32, 64,
          {{"NVIDIA GeForce RTX 5080", 16}},
-         {"Disk 0 \xC2\xB7 Samsung SSD 990 PRO 2TB (C:)", "Disk 1 \xC2\xB7 WD_BLACK SN850X 4TB (D:)"},
+         {{"Disk 0 \xC2\xB7 Samsung SSD 990 PRO 2TB (C:)", 0}, {"Disk 1 \xC2\xB7 WD_BLACK SN850X 4TB (D:)", 1}},
+         {{"Standard NVM Express Controller", "PCI bus 1, device 0, function 0", "gen4 x4", 7.4e9f},
+          {"Standard NVM Express Controller", "PCI bus 4, device 0, function 0", "gen4 x4", 7.4e9f}},
          {{"C:", 1862}, {"D:", 3726}},
          {{"cl.exe", 0.34, 1840, 0, 38, 0,
            {"<D:/src/atlas/engine/render/renderer.cpp", ">D:/src/atlas/build/obj/renderer.obj",
             ">D:/src/atlas/build/obj/scene_graph.obj", "<D:/src/atlas/build/pch/engine.pch",
-            ">D:/src/atlas/build/obj/physics_world.obj"}},
+            ">D:/src/atlas/build/obj/physics_world.obj"}, 318},
           {"link.exe", 0.12, 2210, 0, 61, 0,
            {">D:/src/atlas/build/bin/atlas.exe", ">D:/src/atlas/build/bin/atlas.pdb", "<D:/src/atlas/build/lib/engine.lib"}},
           {"msbuild.exe", 0.10, 640, 0, 4, 0.02, {">D:/src/atlas/build/atlas.tlog"}},
@@ -85,7 +93,9 @@ inline const std::vector<Profile>& profiles() {
          168},
         {"FORGE", "Windows 11 Pro for Workstations 25H2 (26200)", "AMD Ryzen Threadripper 7970X 32-Cores", 32, 64, 128,
          {{"NVIDIA GeForce RTX 5090", 32}, {"NVIDIA GeForce RTX 5090", 32}},
-         {"Disk 0 \xC2\xB7 Crucial T705 4TB (C:)", "Disk 1 \xC2\xB7 Micron 7450 PRO 8TB (E:)"},
+         {{"Disk 0 \xC2\xB7 Crucial T705 4TB (C:)", 0}, {"Disk 1 \xC2\xB7 Micron 7450 PRO 8TB (E:)", 1}},
+         {{"Standard NVM Express Controller", "PCI bus 3, device 0, function 0", "gen5 x4", 14.8e9f},
+          {"Standard NVM Express Controller", "PCI bus 5, device 0, function 0", "gen4 x4", 7.4e9f}},
          {{"C:", 3726}, {"E:", 7452}},
          {{"python.exe", 0.46, 41800, 97, 310, 1.3,
            {"<E:/datasets/imagenet-21k/train-0412.tar", "<E:/datasets/imagenet-21k/train-0413.tar",
@@ -99,7 +109,9 @@ inline const std::vector<Profile>& profiles() {
          121},
         {"STUDIO", "Windows 11 Home 25H2 (26200)", "Intel Core i7-14700K", 20, 28, 32,
          {{"NVIDIA GeForce RTX 4070 SUPER", 12}, {"Intel UHD Graphics 770", 0.5}},
-         {"Disk 0 \xC2\xB7 Samsung SSD 980 PRO 1TB (C:)", "Disk 1 \xC2\xB7 Seagate FireCuda 530 2TB (R:)"},
+         {{"Disk 0 \xC2\xB7 Samsung SSD 980 PRO 1TB (C:)", 0}, {"Disk 1 \xC2\xB7 Seagate FireCuda 530 2TB (R:)", 1}},
+         {{"Standard NVM Express Controller", "PCI bus 2, device 0, function 0", "gen4 x4", 7.4e9f},
+          {"Standard NVM Express Controller", "PCI bus 6, device 0, function 0", "gen3 x4", 3.7e9f}},
          {{"C:", 931}, {"R:", 1863}},
          {{"obs64.exe", 0.38, 1240, 46, 9.4, 1.1, {">R:/Recordings/2026-12-07 19-02-11.mkv"}},
           {"NDI Screen Capture.exe", 0.11, 310, 14, 0, 14},
@@ -111,14 +123,17 @@ inline const std::vector<Profile>& profiles() {
          142},
         {"VAULT", "Windows Server 2025 Standard 24H2 (26100)", "Intel Xeon E-2388G", 8, 16, 64,
          {{"Intel UHD Graphics P750", 0.5}},
-         {"Disk 0 \xC2\xB7 Samsung PM9A3 960GB (C:)", "Disk 1 \xC2\xB7 WDC WUH722020ALE6L4", "Disk 2 \xC2\xB7 WDC WUH722020ALE6L4",
-          "Disk 3 \xC2\xB7 WDC WUH722020ALE6L4", "Disk 4 \xC2\xB7 WDC WUH722020ALE6L4"},
+         {{"Disk 0 \xC2\xB7 Samsung PM9A3 960GB (C:)", 0}, {"Disk 1 \xC2\xB7 WDC WUH722020ALE6L4 (T:)", 1},
+          {"Disk 2 \xC2\xB7 WDC WUH722020ALE6L4 (T:)", 1}, {"Disk 3 \xC2\xB7 WDC WUH722020ALE6L4 (T:)", 1},
+          {"Disk 4 \xC2\xB7 WDC WUH722020ALE6L4 (T:)", 1}},
+         {{"Standard NVM Express Controller", "PCI bus 4, device 0, function 0", "gen4 x4", 7.4e9f},
+          {"Broadcom MegaRAID SAS 9560-8i", "PCI bus 1, device 0, function 0", "gen3 x8", 7.4e9f}},
          {{"C:", 893}, {"T:", 54900}},
          {{"System", 0.30, 0.2, 0, 180, 236,
            {">T:/Backups/ATLAS/2026-12-07/Users.vhdx", ">T:/Backups/ATLAS/2026-12-07/Projects.vhdx", ">T:/$LogFile"}},
-          {"vssvc.exe", 0.12, 46, 0, 22, 0, {">T:/System Volume Information/{3808876b-c176-4e48-b7ae-04046e6cc752}"}},
+          {"vssvc.exe", 0.12, 46, 0, 22, 0, {">T:/System Volume Information/{3808876b-c176-4e48-b7ae-04046e6cc752}", "<T:"}},
           {"robocopy.exe", 0.22, 31, 0, 240, 0, {">T:/Backups/FORGE/2026-12-07/datasets.vhdx"}},
-          {"MsMpEng.exe", 0.14, 410, 0, 12, 0, {"<T:/Backups/ATLAS/2026-12-07/Users.vhdx"}},
+          {"MsMpEng.exe", 0.14, 410, 0, 12, 0, {"<T:/Backups/ATLAS/2026-12-07/Users.vhdx"}, 46},
           {"sqlservr.exe", 0.10, 8200, 0, 4, 0.2, {">C:/SQL/Data/inventory.mdf", ">C:/SQL/Data/inventory_log.ldf"}},
           {"w3wp.exe", 0.04, 620, 0, 0.3, 0.4, {">C:/inetpub/logs/LogFiles/W3SVC1/u_ex261207.log"}},
           {"sshd.exe", 0.01, 11, 0, 0.1, 0.03}, {"dfsrs.exe", 0.03, 190, 0, 3, 2.1, {">T:/Shares/Projects/DfsrPrivate/Staging/staging.frx"}}},
@@ -144,7 +159,14 @@ inline proto::Hello hello(int pi) {
         for (auto e : engineNames()) gi.engines.push_back(e);
         h.gpus.push_back(std::move(gi));
     }
-    for (auto d : p.disks) h.disks.push_back(d);
+    for (auto& d : p.disks) {
+        proto::DiskInfo i;
+        i.number = static_cast<uint16_t>(h.disks.size());
+        i.controller = static_cast<int16_t>(d.controller);
+        i.name = d.name;
+        h.disks.push_back(std::move(i));
+    }
+    h.controllers = p.controllers;
     return h;
 }
 
@@ -268,12 +290,14 @@ inline void fast(int pi, double t, proto::Fast& f) {
         double share = p.disks.size() == 1 ? 1.0 : (d == 0 ? first : (1.0 - first) / (p.disks.size() - 1));
         ds.readBps = static_cast<float>(rd * share);
         ds.writeBps = static_cast<float>(wr * share);
-        ds.active = static_cast<float>(std::clamp((rd + wr) * share / 4e6, 0.0, 99.0));
         // Flash answers in a fraction of a millisecond; the file server's spinning disks take several, more when busy.
-        const bool spinning = pi == 3 && d > 0;
+        // One of those is failing, as its health says, and everything written across the four waits for it.
+        const bool spinning = pi == 3 && d > 0, failing = spinning && d == 3;
+        const double wobble = N(0.9, 60 + static_cast<uint32_t>(d));
+        ds.active = static_cast<float>(std::clamp((rd + wr) * share / (failing ? 0.42e6 : spinning ? 1.2e6 : 4e6), 0.0, failing ? 100.0 : 99.0));
         if (ds.active >= 0.5f)
-            ds.responseMs = static_cast<float>(spinning ? 5.5 + 0.16 * ds.active + 3 * N(0.9, 60 + static_cast<uint32_t>(d))
-                                                        : 0.07 + 0.004 * ds.active + 0.1 * N(0.9, 60 + static_cast<uint32_t>(d)));
+            ds.responseMs = static_cast<float>(failing ? 40 + 1.1 * ds.active + 50 * wobble
+                                               : spinning ? 5.5 + 0.16 * ds.active + 3 * wobble : 0.07 + 0.004 * ds.active + 0.1 * wobble);
         f.disks.push_back(ds);
     }
     f.netRx = static_cast<float>(rx);
@@ -376,6 +400,11 @@ inline const std::vector<std::string>& serviceHosts() {
     return v;
 }
 
+// What a megabyte costs a disk: small transfers from all over it take far longer than one long run.
+inline float effortOf(const std::string& name) {
+    return name == "sqlservr.exe" ? 6.f : name == "dfsrs.exe" ? 5.f : name == "vssvc.exe" ? 3.f : name == "MsMpEng.exe" ? 2.f : 1.f;
+}
+
 inline void slow(int pi, double t, const proto::Fast& f, proto::Slow& out, double purgedAt) {
     const Profile& p = profiles()[pi];
     const uint32_t s = 5000u * (pi + 1);
@@ -450,31 +479,42 @@ inline void slow(int pi, double t, const proto::Fast& f, proto::Slow& out, doubl
             wts.push_back(w);
             wsum += w;
         }
-        for (size_t j = 0; j < d.files.size(); j++) {
-            float rate = static_cast<float>(pr.ioBps * wts[j] / wsum);
-            if (rate < 8192) continue;
-            proto::FileIo fi;
-            fi.pid = pr.pid;
-            (d.files[j][0] == '<' ? fi.readBps : fi.writeBps) = rate;
-            fi.path = d.files[j] + 1;
-            for (char& c : fi.path)
-                if (c == '/') c = 92;   // backslash
-            out.files.push_back(std::move(fi));
-        }
+        auto moves = [&](const char* file, double rate, uint32_t more) {
+            if (rate < 8192) return;
+            // The system drive is a disk of its own; a volume on the disks after it is spread over all of them.
+            const int first = file[1] == 'C' ? 0 : 1, count = first ? static_cast<int>(p.disks.size()) - 1 : 1;
+            for (int k = first; k < first + count; k++) {
+                proto::FileIo fi;
+                fi.pid = pr.pid;
+                fi.disk = static_cast<int16_t>(k);
+                fi.more = more;
+                (file[0] == '<' ? fi.readBps : fi.writeBps) = static_cast<float>(rate / count);
+                fi.busy = effortOf(pr.name);   // for a megabyte: see below
+                if (!more && strchr(file, '/')) fi.path = file + 1;
+                for (char& c : fi.path)
+                    if (c == '/') c = 92;   // backslash
+                out.files.push_back(std::move(fi));
+            }
+        };
+        const double others = d.others ? 0.2 : 0.0;   // their part of it
+        for (size_t j = 0; j < d.files.size(); j++) moves(d.files[j], pr.ioBps * (1 - others) * wts[j] / wsum, 0);
+        if (d.others) moves(d.files.back(), pr.ioBps * others, static_cast<uint32_t>(d.others * (0.7 + 0.6 * noise(t * 0.9, s + 500 + static_cast<uint32_t>(i)))));
         out.procs.push_back(std::move(pr));
     }
     out.ioTrace = 0;
-    // The files add up to what the disks are doing, as they would on a real machine.
-    {
-        double rd = 0, wr = 0, frd = 0, fwr = 0;
-        for (auto& d : f.disks) { rd += d.readBps; wr += d.writeBps; }
-        for (auto& fi : out.files) { frd += fi.readBps; fwr += fi.writeBps; }
+    // The files on each disk add up to what it is doing, as they would on a real machine.
+    for (size_t k = 0; k < f.disks.size(); k++) {
+        double frd = 0, fwr = 0;
+        for (auto& fi : out.files)
+            if (fi.disk == static_cast<int>(k)) { frd += fi.readBps; fwr += fi.writeBps; }
         for (auto& fi : out.files) {
-            fi.readBps = frd > 0 ? static_cast<float>(fi.readBps * rd / frd) : 0.f;
-            fi.writeBps = fwr > 0 ? static_cast<float>(fi.writeBps * wr / fwr) : 0.f;
+            if (fi.disk != static_cast<int>(k)) continue;
+            fi.readBps = frd > 0 ? static_cast<float>(fi.readBps * f.disks[k].readBps / frd) : 0.f;
+            fi.writeBps = fwr > 0 ? static_cast<float>(fi.writeBps * f.disks[k].writeBps / fwr) : 0.f;
+            fi.busy *= (fi.readBps + fi.writeBps) / 1048576.f;
         }
-        std::erase_if(out.files, [](const proto::FileIo& fi) { return fi.readBps + fi.writeBps < 8192; });
     }
+    std::erase_if(out.files, [](const proto::FileIo& fi) { return fi.readBps + fi.writeBps < 8192; });
     std::sort(out.files.begin(), out.files.end(), [](const proto::FileIo& a, const proto::FileIo& b) {
         return a.readBps + a.writeBps > b.readBps + b.writeBps;
     });

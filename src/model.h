@@ -108,6 +108,20 @@ struct GpuDesc {
     std::vector<uint8_t> engineWork;   // GpuWork per engine
 };
 
+struct DiskDesc {
+    int number = 0;        // as in \\.\PhysicalDriveN
+    int controller = -1;   // place in Host::controllers, -1 when it is not known
+    std::wstring name;     // "Disk 0 · Samsung 990 PRO (C:)"
+    // Averaged over the last second or so, to be read and ranked by.
+    float active = 0;             // percent of the time it had work
+    float ms = -1;                // how long a transfer takes, <0 = none to measure
+};
+
+struct ControllerDesc {
+    std::wstring name, where, link;   // see proto::ControllerInfo
+    float linkBps = 0;
+};
+
 struct ProcRow {
     uint32_t pid = 0, threads = 0, handles = 0;
     float cpu = 0, gpu = 0, io = 0, net = 0, faults = 0;
@@ -221,14 +235,26 @@ inline std::wstring endText(const uint8_t* a, bool v6, uint16_t port, bool liste
     return (bracket ? L"[" + s + L"]" : s) + L":" + std::to_wstring(port);
 }
 
-// A file a disk is working on. Rows linger for a few seconds after the last
+// A file a disk is working on; or, without a path, what a process moved besides
+// the files that are listed. Rows linger for a few seconds after the last
 // transfer so the list can be read instead of flickering.
 struct FileRow {
+    // Its part of the work of one disk. A file on a striped or mirrored volume is on several.
+    struct On {
+        int disk = -1;               // physical drive number, -1 when it is not known
+        uint32_t more = 0;           // without a path: how many files
+        float read = 0, write = 0;   // bytes/sec in the latest second
+        float busy = 0;              // what they took of the disk's time (proto::FileIo::busy)
+        float score = 0;             // the same lately, for ordering
+        double seen = 0;
+    };
     uint32_t pid = 0;
+    bool rest = false;                    // without a path: further files, not transfers that belong to none
     std::wstring path, file, dir, proc;   // the path, its last part, the rest, and the process name
-    float read = 0, write = 0;            // bytes/sec in the latest second
+    float read = 0, write = 0;            // bytes/sec in the latest second, on all its disks together
     float score = 0;                      // recent activity, for ordering
     double seen = 0;
+    std::vector<On> on;   // by disk number
 };
 
 struct VolRow {
@@ -262,7 +288,9 @@ struct Host {
     uint32_t logical = 0, cores = 0;
     uint64_t ramTotal = 0;
     std::vector<GpuDesc> gpus;
-    std::vector<std::wstring> disks;
+    std::vector<DiskDesc> disks;   // in the order of proto::Fast::disks
+    std::vector<ControllerDesc> controllers;
+    uint64_t helloSeq = 0;         // goes up each time the machine says what it is made of
 
     uint64_t epoch = 1;   // bumped whenever the series layout is rebuilt
     uint64_t n = 0;       // samples appended so far
@@ -384,7 +412,16 @@ struct Host {
             gpus.push_back(std::move(d));
         }
         disks.clear();
-        for (auto& k : h.disks) disks.push_back(widen(k));
+        for (auto& k : h.disks) {
+            DiskDesc d;
+            d.number = k.number;
+            d.controller = k.controller >= 0 && k.controller < static_cast<int>(h.controllers.size()) ? k.controller : -1;
+            d.name = widen(k.name);
+            disks.push_back(std::move(d));
+        }
+        controllers.clear();
+        for (auto& c : h.controllers) controllers.push_back({widen(c.name), widen(c.where), widen(c.link), c.linkBps});
+        helloSeq++;
         if (!sameShape) {
             epoch++;
             n = 0;
@@ -435,6 +472,11 @@ struct Host {
         for (auto& d : f.disks) { r += d.readBps; w += d.writeBps; }
         diskR.at(i) = r;
         diskW.at(i) = w;
+        const float ease = 1.f - expf(-static_cast<float>(std::clamp(n > 0 ? ts - timeAt(n - 1) : 5.0, 0.0, 5.0)));
+        for (size_t k = 0; k < disks.size() && k < f.disks.size(); k++) {
+            disks[k].active += (f.disks[k].active - disks[k].active) * ease;
+            disks[k].ms = f.disks[k].responseMs;   // an average already
+        }
         for (size_t g = 0; g < gpuUtil.size() && g < f.gpus.size(); g++) {
             gpuUtil[g].at(i) = f.gpus[g].util;
             uint64_t tot = gpus[g].dedicatedTotal;
@@ -495,31 +537,50 @@ struct Host {
         for (auto& v : s.vols) vr.push_back(VolRow{widen(v.name), v.total, v.free});
         const double now = nowSec();
         std::lock_guard<std::mutex> lk(g_mu);
-        for (FileRow& f : files) f.read = f.write = 0;
+        for (FileRow& f : files) {
+            f.read = f.write = 0;
+            for (auto& o : f.on) o.read = o.write = o.busy = 0;
+        }
         for (auto& f : s.files) {
             std::wstring path = widen(f.path);
+            const bool rest = path.empty() && f.more;
             FileRow* row = nullptr;
             for (FileRow& k : files)
-                if (k.pid == f.pid && k.path == path) { row = &k; break; }
+                if (k.pid == f.pid && k.rest == rest && k.path == path) { row = &k; break; }
             if (!row) {
                 files.emplace_back();
                 row = &files.back();
                 row->pid = f.pid;
+                row->rest = rest;
                 size_t cut = path.find_last_of(L'\\');
                 row->file = cut == std::wstring::npos ? path : path.substr(cut + 1);
                 row->dir = cut == std::wstring::npos ? L"" : path.substr(0, cut);
                 if (row->file.empty()) { row->file = path; row->dir.clear(); }   // a volume root
                 row->path = std::move(path);
             }
+            auto on = std::find_if(row->on.begin(), row->on.end(), [&](const FileRow::On& o) { return o.disk >= f.disk; });
+            if (on == row->on.end() || on->disk != f.disk) {
+                on = row->on.emplace(on);
+                on->disk = f.disk;
+            }
             // The same file can be reported through more than one handle.
             row->read += f.readBps;
             row->write += f.writeBps;
-            row->seen = now;
+            on->read += f.readBps;
+            on->write += f.writeBps;
+            on->busy += f.busy;
+            on->more = f.more;
+            row->seen = on->seen = now;
+            if (row->pid == proto::PID_SEVERAL) row->proc = L"several programs";
             if (row->proc.empty())
                 for (auto& p : rows)
                     if (p.pid == f.pid) { row->proc = p.name; break; }
         }
-        for (FileRow& f : files) f.score = std::max(f.score * 0.75f, f.read + f.write);
+        for (FileRow& f : files) {
+            f.score = std::max(f.score * 0.75f, f.read + f.write);
+            for (auto& o : f.on) o.score = std::max(o.score * 0.75f, o.busy + (o.read + o.write) * 1e-15f);   // by size if nothing timed them
+            std::erase_if(f.on, [&](const FileRow::On& o) { return now - o.seen > 5.0; });
+        }
         std::erase_if(files, [&](const FileRow& f) { return now - f.seen > 5.0; });
         std::stable_sort(files.begin(), files.end(), [](const FileRow& a, const FileRow& b) { return a.score > b.score; });
         ioTrace = s.ioTrace;

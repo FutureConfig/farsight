@@ -184,7 +184,8 @@ struct Adapter {
 
 struct Disk {
     HANDLE h = INVALID_HANDLE_VALUE;
-    int number = 0;   // as in \\.\PhysicalDriveN
+    int number = 0;        // as in \\.\PhysicalDriveN
+    int controller = -1;   // place in Impl::controllers
     std::string name;
     int64_t prevRead = 0, prevWrite = 0, prevIdle = 0, prevQuery = 0;
     int64_t prevBusy = 0, prevCount = 0;   // time spent on transfers, and how many there were
@@ -229,6 +230,7 @@ struct Collector::Impl {
     std::vector<Adapter> adapters;
     uint32_t totalNodes = 0;
     std::vector<Disk> disks;
+    std::vector<proto::ControllerInfo> controllers;
 
     std::vector<NET_LUID> nics;
     int64_t lastNicScan = 0;
@@ -516,6 +518,13 @@ struct Collector::Impl {
             if (!letters[n].empty()) d.name += " (" + letters[n] + ")";
             disks.push_back(std::move(d));
         }
+
+        std::vector<int> numbers;
+        for (const Disk& k : disks) numbers.push_back(k.number);
+        health::Controllers found = health::controllersOf(numbers);
+        controllers = std::move(found.list);
+        for (Disk& k : disks)
+            if (auto it = found.of.find(k.number); it != found.of.end()) k.controller = it->second;
     }
 
     void scanNics() {
@@ -594,7 +603,14 @@ proto::Hello Collector::hello() const {
         g.engines = a.engines;
         h.gpus.push_back(std::move(g));
     }
-    for (auto& k : d->disks) h.disks.push_back(k.name);
+    for (auto& k : d->disks) {
+        proto::DiskInfo i;
+        i.number = static_cast<uint16_t>(k.number);
+        i.controller = static_cast<int16_t>(k.controller);
+        i.name = k.name;
+        h.disks.push_back(std::move(i));
+    }
+    h.controllers = d->controllers;
     return h;
 }
 
@@ -862,8 +878,11 @@ void Collector::sampleSlow(proto::Slow& out) {
     for (auto& f : io.files) {
         proto::FileIo o;
         o.pid = f.pid;
+        o.disk = static_cast<int16_t>(f.disk);
+        o.more = f.more;
         o.readBps = static_cast<float>(f.read / io.seconds);
         o.writeBps = static_cast<float>(f.written / io.seconds);
+        o.busy = static_cast<float>(f.busy / io.seconds);
         o.path = f.path;
         out.files.push_back(std::move(o));
     }

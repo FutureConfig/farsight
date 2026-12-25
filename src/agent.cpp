@@ -88,9 +88,14 @@ static int ioDump() {
             if (p.second.netSent + p.second.netReceived >= 4096 || p.second.retransmits)
                 printf("  pid %6u sent=%8llu received=%8llu retransmits=%u\n", p.first, p.second.netSent, p.second.netReceived,
                        p.second.retransmits);
-        for (size_t k = 0; k < w.files.size() && k < 12; k++)
-            printf("  file pid %6u r=%8llu w=%8llu %s\n", w.files[k].pid, w.files[k].read, w.files[k].written,
-                   w.files[k].path.c_str());
+        for (size_t k = 0, named = 0; k < w.files.size(); k++) {
+            const IoFile& f = w.files[k];
+            if (!f.path.empty() && named++ >= 12) continue;
+            printf("  file disk %d pid %6d r=%8llu w=%8llu busy=%.4f %s", f.disk, static_cast<int>(f.pid), f.read, f.written, f.busy,
+                   f.path.c_str());
+            if (f.path.empty()) printf(f.more ? "(%u more files)" : "(no file)", f.more);
+            printf("\n");
+        }
         size_t shown = 0;
         for (auto& k : w.conns) {
             if (k.sent + k.received < 2048 || shown++ >= 12) continue;
@@ -301,7 +306,14 @@ static int dump(int intervalMs) {
         for (auto& e : g.engines) printf(" [%s]", e.c_str());
         printf("\n");
     }
-    for (auto& k : h.disks) printf("disk=%s\n", k.c_str());
+    for (auto& k : h.disks) {
+        printf("disk=%s number=%u", k.name.c_str(), k.number);
+        if (k.controller >= 0) printf(" on [%d]", k.controller);
+        printf("\n");
+    }
+    for (size_t i = 0; i < h.controllers.size(); i++)
+        printf("controller=[%zu] %s, %s, link %s, carries %.0f MB/s\n", i, h.controllers[i].name.c_str(), h.controllers[i].where.c_str(),
+               h.controllers[i].link.empty() ? "not known" : h.controllers[i].link.c_str(), h.controllers[i].linkBps / 1e6);
 
     LARGE_INTEGER f, a, b;
     QueryPerformanceFrequency(&f);

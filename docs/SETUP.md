@@ -116,7 +116,7 @@ ssh, scp and WinRM attempt is recorded with how it ended.
 
 | Where | What | Removed by |
 | --- | --- | --- |
-| watched PC, `%TEMP%\farsight-agent-<hash>.exe` | the ~450 KB sampler; runs only during a session | delete it; older copies are cleaned up automatically |
+| watched PC, `%TEMP%\farsight-agent-<hash>.exe` | the ~660 KB sampler; runs only during a session | delete it; older copies are cleaned up automatically |
 | watched PC, event trace session `Farsight-IO-<pid>` | in memory only, while the sampler runs as an administrator; feeds the Files view and Net column | stops with the sampler; if the sampler was killed, the next session or a reboot clears it, or `logman stop Farsight-IO-<pid> -ets` (elevated; `logman query -ets` lists the name) |
 | watched PC with an AMD RAID device in use and RAIDXpert2 installed | nothing is left behind: the sampler, as an administrator, runs RAIDXpert2's own `rcadm.exe -M -qa` every two minutes to read array and disk state. It is not run on any other machine | nothing to remove |
 | watched PC, `administrators_authorized_keys` | one line: the Farsight PC's public key | `Enable-FarsightTarget.ps1 -Undo -PublicKey …` |

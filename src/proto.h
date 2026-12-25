@@ -12,7 +12,7 @@
 namespace proto {
 
 constexpr uint32_t MAGIC = 0x54485346;   // "FSHT"
-constexpr uint16_t VERSION = 8;
+constexpr uint16_t VERSION = 9;
 constexpr uint32_t MAX_PAYLOAD = 8u << 20;
 
 enum FrameType : uint16_t { F_HELLO = 1, F_FAST = 2, F_SLOW = 3, F_HEALTH = 4, F_NET = 5 };
@@ -80,13 +80,29 @@ struct GpuInfo {
     std::vector<std::string> engines;   // one per GPU node, e.g. "3D", "Video Decode"
 };
 
+struct DiskInfo {
+    uint16_t number = 0;       // as in \\.\PhysicalDriveN
+    int16_t controller = -1;   // which of Hello::controllers it is attached to, -1 when that is not known
+    std::string name;          // "Disk 0 · Samsung 990 PRO (C:)"
+};
+
+// What disks are attached to: an NVMe drive's own controller, a SATA, SAS or RAID
+// controller, or for a USB drive the USB controller it ends up at.
+struct ControllerInfo {
+    std::string name;          // "Broadcom MegaRAID SAS 9560-8i"
+    std::string where;         // "PCI bus 3, device 0, function 0"
+    std::string link;          // "gen3 x8"; empty when it has none, or one that says nothing
+    float linkBps = 0;         // what that link carries in practice, bytes/sec; 0 = not known
+};
+
 struct Hello {
     std::string host, os, cpu;
     uint32_t logical = 0, cores = 0;
     uint64_t ramTotal = 0;
     uint32_t intervalMs = 0;
     std::vector<GpuInfo> gpus;
-    std::vector<std::string> disks;     // "Disk 0 · Samsung 990 PRO (C:)"
+    std::vector<DiskInfo> disks;
+    std::vector<ControllerInfo> controllers;
 };
 
 inline void encode(Writer& w, const Hello& h) {
@@ -99,7 +115,9 @@ inline void encode(Writer& w, const Hello& h) {
         for (auto& e : g.engines) w.str(e);
     }
     w.put<uint16_t>(static_cast<uint16_t>(h.disks.size()));
-    for (auto& d : h.disks) w.str(d);
+    for (auto& d : h.disks) { w.put(d.number); w.put(d.controller); w.str(d.name); }
+    w.put<uint16_t>(static_cast<uint16_t>(h.controllers.size()));
+    for (auto& c : h.controllers) { w.str(c.name); w.str(c.where); w.str(c.link); w.put(c.linkBps); }
 }
 
 inline bool decode(Reader& r, Hello& h) {
@@ -117,7 +135,18 @@ inline bool decode(Reader& r, Hello& h) {
     }
     uint16_t nd = r.get<uint16_t>();
     h.disks.clear();
-    for (uint16_t i = 0; i < nd && r.ok; i++) h.disks.push_back(r.str());
+    for (uint16_t i = 0; i < nd && r.ok; i++) {
+        DiskInfo d;
+        d.number = r.get<uint16_t>(); d.controller = r.get<int16_t>(); d.name = r.str();
+        h.disks.push_back(std::move(d));
+    }
+    uint16_t nc = r.get<uint16_t>();
+    h.controllers.clear();
+    for (uint16_t i = 0; i < nc && r.ok; i++) {
+        ControllerInfo c;
+        c.name = r.str(); c.where = r.str(); c.link = r.str(); c.linkBps = r.get<float>();
+        h.controllers.push_back(std::move(c));
+    }
     return r.ok;
 }
 
@@ -208,12 +237,18 @@ struct Volume {
     uint64_t total = 0, free = 0;
 };
 
-// A file a disk is being read from or written to right now.
+// A file a disk is being read from or written to right now. A file on several disks has an
+// entry for each. What a process moved besides the files listed is added up in entries without
+// a path, so that a disk's entries account for everything it did.
 struct FileIo {
     uint32_t pid = 0;                    // process whose thread issued the transfer; often System, for cached writes
-    float readBps = 0, writeBps = 0;     // bytes/sec that reached a disk
+    int16_t disk = -1;                   // physical drive number, -1 when the trace does not say
+    uint32_t more = 0;                   // without a path: how many files these are, 0 = transfers that belong to none
+    float readBps = 0, writeBps = 0;     // bytes/sec that reached the disk
+    float busy = 0;                      // how many of these transfers were under way, on average: what they took of the disk's time
     std::string path;
 };
+constexpr uint32_t PID_SEVERAL = 0xFFFFFFFF;   // FileIo::pid of an entry that stands for more than one process
 
 struct Slow {
     uint64_t uptimeMs = 0;
@@ -249,7 +284,10 @@ inline void encode(Writer& w, const Slow& s) {
     for (auto& v : s.vols) { w.str(v.name); w.put(v.total); w.put(v.free); }
     w.put(s.ioTrace);
     w.put<uint16_t>(static_cast<uint16_t>(s.files.size()));
-    for (auto& f : s.files) { w.put(f.pid); w.put(f.readBps); w.put(f.writeBps); w.str(f.path); }
+    for (auto& f : s.files) {
+        w.put(f.pid); w.put(f.disk); w.put(f.more); w.put(f.readBps); w.put(f.writeBps); w.put(f.busy);
+        w.str(f.path);
+    }
     w.put(s.memLists); w.put(s.canPurge); w.put(s.memStandby); w.put(s.memModified); w.put(s.memFree);
     w.put(s.hardFaults); w.put(s.clock);
 }
@@ -285,7 +323,9 @@ inline bool decode(Reader& r, Slow& s) {
     s.files.clear();
     for (uint16_t i = 0; i < nf && r.ok; i++) {
         FileIo f;
-        f.pid = r.get<uint32_t>(); f.readBps = r.get<float>(); f.writeBps = r.get<float>(); f.path = r.str();
+        f.pid = r.get<uint32_t>(); f.disk = r.get<int16_t>(); f.more = r.get<uint32_t>();
+        f.readBps = r.get<float>(); f.writeBps = r.get<float>(); f.busy = r.get<float>();
+        f.path = r.str();
         s.files.push_back(std::move(f));
     }
     s.memLists = r.get<uint8_t>(); s.canPurge = r.get<uint8_t>();

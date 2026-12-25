@@ -956,6 +956,7 @@ void usbItems(const UsbScan& s, const UsbTraffic& t, std::vector<HealthItem>& al
 // ---- drives ------------------------------------------------------------------
 struct DiskDev {
     std::wstring path;
+    DEVINST inst = 0;         // its device node
     Link link;
     bool hasLink = false;
     std::string controller;   // the storage controller it hangs off, and that controller's driver
@@ -1004,12 +1005,12 @@ std::unordered_map<int, DiskDev> scanDisks() {
         wchar_t id[512] = {};
         DEVPROPTYPE type = 0;
         ULONG size = sizeof(id) - sizeof(wchar_t);
-        DEVINST inst = 0;
-        if (onUsb && CM_Get_Device_Interface_PropertyW(p, &kInstanceId, &type, reinterpret_cast<PBYTE>(id), &size, 0) == CR_SUCCESS)
-            CM_Locate_DevNodeW(&d.usbInst, id, CM_LOCATE_DEVNODE_NORMAL);
-        if (onPci &&
-            CM_Get_Device_Interface_PropertyW(p, &kInstanceId, &type, reinterpret_cast<PBYTE>(id), &size, 0) == CR_SUCCESS &&
-            CM_Locate_DevNodeW(&inst, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
+        if (CM_Get_Device_Interface_PropertyW(p, &kInstanceId, &type, reinterpret_cast<PBYTE>(id), &size, 0) != CR_SUCCESS ||
+            CM_Locate_DevNodeW(&d.inst, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+            d.inst = 0;
+        if (onUsb) d.usbInst = d.inst;
+        if (onPci && d.inst) {
+            DEVINST inst = d.inst;
             // The controller the drive hangs off is a few steps up the tree.
             for (int up = 0; up < 5 && !(d.hasLink && !d.controller.empty()); up++) {
                 DEVINST parent = 0;
@@ -1026,6 +1027,39 @@ std::unordered_map<int, DiskDev> scanDisks() {
         out[static_cast<int>(dn.DeviceNumber)] = std::move(d);
     }
     return out;
+}
+
+std::wstring instanceId(DEVINST inst) {
+    wchar_t id[MAX_DEVICE_ID_LEN + 1] = {};
+    if (CM_Get_Device_IDW(inst, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) return {};
+    CharUpperBuffW(id, static_cast<DWORD>(wcslen(id)));
+    return id;
+}
+
+// The device a disk is attached to: the nearest storage controller above it. For a drive on USB that is
+// only its own bridge chip, so there it is the USB controller, which every drive on its ports shares.
+DEVINST controllerOf(DEVINST disk) {
+    DEVINST nearest = 0, onBus = 0, at = disk;
+    for (int up = 0; up < 24; up++) {
+        DEVINST parent = 0;
+        if (!at || CM_Get_Parent(&parent, at, 0) != CR_SUCCESS) break;
+        if (instanceId(at).rfind(L"USB\\ROOT_HUB", 0) == 0) return parent;
+        const std::wstring cls = propText(parent, kDeviceClass), id = instanceId(parent);
+        // (A channel of an old IDE controller is of the same class as the controller above it.)
+        if (!nearest && (cls == L"SCSIAdapter" || cls == L"HDC" || cls == L"SDHost") && id.rfind(L"PCIIDE\\", 0) != 0) nearest = parent;
+        if (!onBus && id.rfind(L"PCI\\", 0) == 0) onBus = parent;   // a card reader, say
+        at = parent;
+    }
+    return nearest ? nearest : onBus;
+}
+
+// What a controller's PCIe link carries in practice, in bytes a second: its lanes' rate once the encoding is taken
+// off, less about 6% for the packets' headers. 0 when the link says nothing: whatever is built into an AMD processor
+// or chipset, and what virtual machines are given, answers with a made-up one ("gen1 x1", "gen4 x16").
+double linkCarries(const std::wstring& id, const Link& l) {
+    static const double lane[] = {0, 250e6, 500e6, 985e6, 1969e6, 3938e6, 7563e6};
+    const bool madeUp = hexAfter(id, L"VEN_") == 0x1022 || (l.maxSpeed <= 1 && l.maxWidth <= 1) || l.width > 16;
+    return madeUp || l.speed >= sizeof(lane) / sizeof(lane[0]) ? 0 : lane[l.speed] * l.width * 0.94;
 }
 
 // NVMe SMART / health log (log page 2), 512 bytes.
@@ -1849,6 +1883,34 @@ UsbTraffic Probe::Impl::usbTraffic(const Context& ctx, double now) {
     usbBefore = ctx.usbBytes;
     usbBeforeAt = now;
     return t;
+}
+
+Controllers controllersOf(const std::vector<int>& disks) {
+    Controllers out;
+    const std::unordered_map<int, DiskDev> devs = scanDisks();
+    std::unordered_map<DEVINST, int> known;
+    for (int n : disks) {
+        auto dev = devs.find(n);
+        const DEVINST ctl = dev == devs.end() ? 0 : controllerOf(dev->second.inst);
+        if (!ctl) continue;
+        auto [it, added] = known.emplace(ctl, static_cast<int>(out.list.size()));
+        out.of[n] = it->second;
+        if (!added) continue;
+        proto::ControllerInfo c;
+        c.name = utf8(propText(ctl, kDeviceName).c_str());
+        const std::wstring id = instanceId(ctl), cls = propText(ctl, kDeviceClass);
+        if (id.rfind(L"PCI\\", 0) == 0) c.where = utf8(propText(ctl, kLocationInfo).c_str());
+        if (cls == L"USB") {   // "AMD USB 3.20 eXtensible Host Controller - 1.10 (Microsoft)": the rest is its driver's version
+            const size_t dash = c.name.find(" - ");
+            if (dash != std::string::npos) c.name.resize(dash);
+        } else if (Link l; readLink(ctl, l)) {
+            c.linkBps = static_cast<float>(linkCarries(id, l));
+            if (c.linkBps > 0) c.link = l.text();
+        }
+        if (c.name.empty()) c.name = "Controller";
+        out.list.push_back(std::move(c));
+    }
+    return out;
 }
 
 Probe::Probe() : d(new Impl) {}

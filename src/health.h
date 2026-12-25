@@ -28,6 +28,13 @@ struct Context {
     std::unordered_map<std::string, IoUsb> usbBytes;   // and this is what each device has moved, by where it is plugged in
 };
 
+// What each of these disks (physical drive numbers) is attached to. Disks that share a controller share what it can carry.
+struct Controllers {
+    std::vector<proto::ControllerInfo> list;
+    std::unordered_map<int, int> of;   // physical drive number -> place in the list
+};
+Controllers controllersOf(const std::vector<int>& disks);
+
 // The output of AMD RAIDXpert2's `rcadm -M -qa` as health rows: one for each
 // array, and the state of the disks behind them.
 std::vector<proto::HealthItem> raidReport(const std::string& rcadmOutput);

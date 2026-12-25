@@ -1331,7 +1331,10 @@ static int g_rateIdx = 2;                    // 2 / 5 / 10 / 20 Hz
 static const int kRates[] = {500, 200, 100, 50};
 static int g_sortCol = 2;
 static bool g_sortDesc = true;
-static int g_fileSort = -1;                  // files: -1 = busiest lately first, else 0 file, 1 process, 2 read, 3 write, 4 both
+// Files: -1 = busiest lately first, else 0 file, 1 process, 2 read, 3 write, 4 both; or under a heading for
+// each disk or each controller, the hardest working one first.
+constexpr int kByDisk = 5, kByController = 6;
+static int g_fileSort = -1;
 // Connections: [0] the connections, [1] the listening ports. -1 = the usual order
 // (busiest first, or by port), else a column of that table.
 static int g_connMode = 0;
@@ -3193,8 +3196,9 @@ static const std::wstring& fitPath(int font, const std::wstring& s, float maxW) 
 }
 
 // The list's own scrolling, shared by both views. Returns the first visible row.
-static size_t tableScroll(int pane, const R& body, size_t count, float rowH, float dt) {
-    float maxScroll = std::max(0.f, count * rowH - body.h);
+// `more` is what the list takes besides its rows: the air above the headings in it.
+static size_t tableScroll(int pane, const R& body, size_t count, float rowH, float dt, float more = 0) {
+    float maxScroll = std::max(0.f, count * rowH + more - body.h);
     float& scroll = g_scroll[pane];
     float& target = g_scrollTarget[pane];
     if (g_pass == 1) {
@@ -3208,16 +3212,175 @@ static size_t tableScroll(int pane, const R& body, size_t count, float rowH, flo
     }
     return static_cast<size_t>(scroll / rowH);
 }
-static void tableScrollbar(int pane, const R& r, const R& body, size_t count, float rowH) {
-    float maxScroll = std::max(0.f, count * rowH - body.h);
+static void tableScrollbar(int pane, const R& r, const R& body, size_t count, float rowH, float more = 0) {
+    float maxScroll = std::max(0.f, count * rowH + more - body.h);
     if (maxScroll <= 0) return;
-    float th = std::max(24.f, body.h * body.h / (count * rowH));
+    float th = std::max(24.f, body.h * body.h / (count * rowH + more));
     float ty = body.y + (body.h - th) * (g_scroll[pane] / maxScroll);
     rfill({r.r() - 7, ty, 3, th}, 1.5f, col(0xFFFFFF, 0.06f));
 }
 
 // Tint behind a transfer rate: nothing below ~16 KB/s, full at ~160 MB/s.
 static float rateHeat(float bps) { return bps < 16384.f ? 0.f : std::min(1.f, 0.12f + log10f(bps / 16384.f) / 4.f); }
+
+// One of a row of choices above a list. Returns how much of the row it takes.
+static float choicePill(float x, float y, const wchar_t* name, const std::wstring& count, bool on, bool& chosen, float pad = 10) {
+    const float nw = textW(F_SMALL, name), pw = nw + pad * 2 + (count.empty() ? 0 : textW(F_SMALL, count) + 8);
+    R pill{x, y, pw, 22};
+    const bool hov = hover(pill);
+    rfill(pill, 7, on ? acc(pal::cpu, 0.16f, 0.1f) : col(hov ? 0x1B2130 : 0x131722));
+    rstroke(pill, 7, on ? acc(pal::cpu, 0.6f, 0.2f) : col(pal::border));
+    text(pill.x + pad, pill.y + 3, F_SMALL, col(on || hov ? pal::text : pal::dim), name);
+    if (!count.empty()) text(pill.x + pad + nw + 8, pill.y + 3, F_SMALL, col(pal::dim), count);
+    chosen = !on && clicked(pill);
+    return pw + 6;
+}
+
+// What some files come to, and how hard the disk, or everything on the controller, that they are on is working.
+struct Moved {
+    float read = 0, write = 0;     // bytes/sec
+    float busy = 0;                // see proto::FileIo
+};
+struct DiskLoad : Moved {
+    int disks = 0;                 // how many it is of; 0 = there are no figures for it
+    float active = 0;              // percent of the time there was work, averaged over its disks
+    float ms = -1;                 // the longest response time among them, <0 = none to measure
+    float link = -1;               // percent of what its PCIe link carries, <0 = not known
+    float most() const { return std::max(active, link); }
+    bool full() const { return most() >= 90.f; }
+};
+static const DiskDesc* diskOf(const Host& h, int number) {
+    for (auto& d : h.disks)
+        if (d.number == number) return &d;
+    return nullptr;
+}
+static const ControllerDesc* controllerOf(const Host& h, int place) {
+    return place >= 0 && place < static_cast<int>(h.controllers.size()) ? &h.controllers[place] : nullptr;
+}
+static DiskLoad loadOf(const Host& h, bool controller, int id, const Moved& files) {
+    DiskLoad l{files};
+    for (auto& d : h.disks) {
+        if ((controller ? d.controller : d.number) != id) continue;
+        l.disks++;
+        l.active += d.active;
+        l.ms = std::max(l.ms, d.ms);
+    }
+    if (l.disks) l.active /= l.disks;
+    // A link carries as much each way at the same time.
+    const ControllerDesc* c = controller ? controllerOf(h, id) : nullptr;
+    if (c && l.disks && c->linkBps > 0) l.link = std::min(100.f, std::max(l.read, l.write) / c->linkBps * 100.f);
+    return l;
+}
+static std::wstring diskLabel(int number) { return number < 0 ? std::wstring(L"Unknown disk") : fmt(L"Disk %d", number); }
+static std::wstring msStr(float ms) { return fmt(ms < 0.095f ? L"%.2f ms" : ms < 10 ? L"%.1f ms" : L"%.0f ms", ms); }
+
+// Some disks, in words: "Disk 0", "Disks 1–4", "Disks 1, 3, 6".
+static std::wstring disksText(std::vector<int> n) {
+    if (n.empty()) return {};
+    if (n.size() == 1) return diskLabel(n[0]);
+    std::sort(n.begin(), n.end());
+    if (n.size() > 2 && n.back() - n.front() == static_cast<int>(n.size()) - 1) return fmt(L"Disks %d\x2013%d", n.front(), n.back());
+    std::wstring s = L"Disks ";
+    for (size_t i = 0; i < n.size(); i++) s += (i ? L", " : L"") + std::to_wstring(n[i]);
+    return s;
+}
+
+// What to call a disk or a controller above its files, and what else there is to say where there is room.
+static std::pair<std::wstring, std::wstring> loadName(const Host& h, bool controller, int id) {
+    if (controller) {
+        const ControllerDesc* c = controllerOf(h, id);
+        std::vector<int> on;
+        for (auto& d : h.disks)
+            if (d.controller == id) on.push_back(d.number);
+        return {c ? c->name : std::wstring(L"Controller not known"), disksText(std::move(on))};
+    }
+    const DiskDesc* d = diskOf(h, id);
+    const std::wstring name = d ? d->name : diskLabel(id);
+    const size_t dot = name.find(L" \x00B7 "), drive = name.rfind(L" (");
+    if (dot == std::wstring::npos) return {name, {}};
+    // "Disk 0 · Samsung 990 PRO (C:)" as "Disk 0 (C:)" and the model
+    const bool drives = drive != std::wstring::npos && drive > dot && name.ends_with(L":)");
+    return {name.substr(0, dot) + (drives ? name.substr(drive) : std::wstring()), name.substr(dot + 3, drives ? drive - dot - 3 : std::wstring::npos)};
+}
+
+// The heading above a disk's or a controller's files: what it is and how hard it is working. `r` is
+// the part left of the rates, and `column` where in it the figures start (0 = as far right as they
+// go); the bar below shows the same over the whole width.
+static void loadHeading(const Host& h, const R& r, float column, float barW, bool controller, int id, const DiskLoad& l) {
+    const auto [name, more] = loadName(h, controller, id);
+    // The figures, the one that matters most first; the second only where there is room for it.
+    struct Part { std::wstring s; bool hot; };
+    std::vector<Part> parts;
+    if (l.disks) parts.push_back({fmt(L"%.0f%% active", l.active), l.active >= 90.f});
+    if (l.link >= 0.5f) parts.insert(l.link > l.active ? parts.begin() : parts.end(), {fmt(L"%.0f%% of link", l.link), l.link >= 90.f});
+    if (!controller && l.ms >= 0) parts.push_back({msStr(l.ms), l.ms >= 100.f});
+    const std::wstring dot = L"  \x00B7  ";
+    const float dotW = textW(F_SMALL, dot), nameW = textW(F_BOLD, name);
+    const float space = column > 0 ? r.r() + 8 - column : r.w;   // (a rate seldom fills its column)
+    float w = -dotW;
+    size_t n = 0;
+    for (; n < parts.size(); n++) {   // the first one beside a shortened name, but not in place of it: the bar says the same
+        const float pw = dotW + textW(F_SMALL, parts[n].s);
+        if (w + pw + (column > 0 ? 0.f : 14 + (n ? nameW : std::min(nameW, 90.f))) > space) break;
+        w += pw;
+    }
+    float x = column > 0 ? column : r.r() - std::max(0.f, w);
+    const float room = n ? x - 14 - r.x : r.w;
+    for (size_t i = 0; i < n; i++) {
+        if (i) x += text(x, r.y + 4, F_SMALL, col(pal::faint), dot);
+        x += text(x, r.y + 4, F_SMALL, parts[i].hot ? acc(pal::warn, 1.f, 0.2f) : col(i ? pal::dim : pal::text), parts[i].s);
+    }
+    const float used = text(r.x, r.y + 2, F_BOLD, col(pal::text), fit(F_BOLD, name, room));
+    // (A few letters of a model still help; half of "Disks 1–4" does not.)
+    if (room - used - 8 >= std::min(controller ? 1e9f : 60.f, textW(F_SMALL, more)))
+        text(r.x + used + 8, r.y + 4, F_SMALL, col(pal::dim), fit(F_SMALL, more, room - used - 8));
+    const R bar{r.x, r.b() - 3, barW, 2};
+    rfill(bar, 1, col(pal::track));
+    if (l.most() >= 0.5f)
+        rfill({bar.x, bar.y, std::max(2.f, bar.w * std::min(1.f, l.most() / 100.f)), bar.h}, 1, acc(l.full() ? pal::warn : pal::diskR, 0.9f, 0.2f));
+}
+
+// The whole story behind such a heading, for the tooltip. `disks`: what the files on each disk come to.
+static std::vector<TipLine> loadTip(const Host& h, bool controller, int id, const DiskLoad& l, std::unordered_map<int, Moved>& disks) {
+    std::vector<TipLine> lines;
+    auto figures = [](float active, float ms, float rd, float wr) {
+        std::wstring s = fmt(L"%.0f%% active", active);
+        if (ms >= 0) s += L"   \x00B7   " + msStr(ms) + L" response";
+        return s + L"   \x00B7   read " + rateStr(rd) + L"   \x00B7   write " + rateStr(wr);
+    };
+    const ControllerDesc* c = nullptr;
+    if (controller) {
+        c = controllerOf(h, id);
+        lines.push_back({pal::text, c ? c->name : std::wstring(L"Windows does not say which controller this is on")});
+    } else {
+        const DiskDesc* d = diskOf(h, id);
+        lines.push_back({pal::text, d ? d->name : diskLabel(id)});
+        if (!d) {
+            lines.push_back({pal::dim, L"Connected after Farsight began to watch this machine, so only its files are known."});
+            return lines;
+        }
+        lines.push_back({l.full() ? pal::warn : pal::diskR, figures(l.active, l.ms, l.read, l.write)});
+        c = controllerOf(h, d->controller);
+        if (c) lines.push_back({pal::dim, L"on " + c->name});
+    }
+    if (c && !c->where.empty()) lines.push_back({pal::dim, c->where});
+    if (controller) {
+        for (auto& d : h.disks)
+            if (d.controller == id) {
+                lines.push_back({d.active >= 90.f ? pal::warn : pal::diskR, d.name});
+                lines.push_back({pal::dim, figures(d.active, d.ms, disks[d.number].read, disks[d.number].write), 14});
+            }
+        if (l.link >= 0)
+            lines.push_back({l.link >= 90.f ? pal::warn : pal::dim,
+                             (l.link < 1 ? L"under 1%" : fmt(L"%.0f%%", l.link)) + L" of the " + rateStr(c->linkBps) + L" its " + c->link +
+                                 L" link carries each way"});
+        if (l.disks > 1) lines.push_back({pal::dim, L"Active is the average over its disks: Windows does not time a controller itself."});
+    } else {
+        lines.push_back({pal::dim, L"Active is the share of the time it had work. A fast drive takes on more even at 100%:"});
+        lines.push_back({pal::dim, L"it is falling behind when the response time climbs as well."});
+    }
+    return lines;
+}
 
 // ---- files view: what the disks are reading and writing, by file ----
 static void filesView(Host& h, const R& r, float hy, float dt) {
@@ -3247,6 +3410,26 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
             line(F_SMALL, pal::dim, L"Windows would not start the event trace this view relies on.");
         }
         return;
+    }
+
+    {
+        static const struct { const wchar_t* name; int sort; } ways[] = {{L"Activity", -1}, {L"Disk", kByDisk}, {L"Controller", kByController}};
+        const std::wstring label = L"Sort by";
+        float pills = 0;
+        for (auto& way : ways) pills += textW(F_SMALL, way.name) + 26;
+        const bool named = pills + textW(F_SMALL, label) + 10 < r.w - 30, tight = pills > r.w - 24;
+        float px = r.x + (named ? 16 : 12);
+        if (named) px += text(px, hy + 4, F_SMALL, col(pal::faint), label) + 10;
+        for (auto& way : ways) {
+            bool chosen = false;
+            px += choicePill(px, hy + 1, way.name, {}, g_fileSort == way.sort, chosen, tight ? 5.f : 10.f);
+            if (!chosen) continue;
+            g_fileSort = way.sort;
+            g_fileDesc = true;
+            g_scrollTarget[P_FILES] = 0;
+            usage::sorted(usage::View::Files);
+        }
+        hy += 28;
     }
 
     // In a narrow pane the process column goes first, then read and write share one column.
@@ -3281,36 +3464,119 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
     fill({r.x + 12, hy + 23, r.w - 24, 1}, col(pal::border));
 
     // The machine's own order is by recent activity; a chosen column is sorted
-    // on top of that, so equal rows (the idle ones above all) keep it.
-    static struct { int host = 0; uint64_t seq = ~0ull; int col = -1; bool desc = false; std::vector<uint32_t> order; } sorted;
-    const bool byColumn = g_fileSort >= 0;
-    if (byColumn && (sorted.host != h.id || sorted.seq != h.procSeq || sorted.col != g_fileSort || sorted.desc != g_fileDesc ||
-                     sorted.order.size() != h.files.size())) {
-        sorted.host = h.id; sorted.seq = h.procSeq; sorted.col = g_fileSort; sorted.desc = g_fileDesc;
-        sorted.order.resize(h.files.size());
-        for (uint32_t i = 0; i < sorted.order.size(); i++) sorted.order[i] = i;
-        const int c = g_fileSort;
-        const bool d = g_fileDesc;
-        auto words = [](const std::wstring& a, const std::wstring& b) {
-            return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
-        };
-        std::stable_sort(sorted.order.begin(), sorted.order.end(), [&](uint32_t a, uint32_t b) {
-            const FileRow &x = h.files[d ? b : a], &y = h.files[d ? a : b];
-            switch (c) {
-                case 0: return words(x.file, y.file);
-                case 1: return words(x.proc, y.proc);
-                case 2: return x.read < y.read;
-                case 3: return x.write < y.write;
-                default: return x.read + x.write < y.read + y.write;
+    // on top of that, so equal rows (the idle ones above all) keep it. By disk or
+    // by controller, a file stands under every one it is on, the one that takes
+    // the most of its time first.
+    const bool byDisk = g_fileSort == kByDisk, byCtl = g_fileSort == kByController, grouped = byDisk || byCtl;
+    struct Line : Moved {           // a file, and what it comes to on those disks
+        int group = 0, row = -1;    // place in h.files; -1 = the heading of a group
+        float score = 0;
+        uint32_t more = 0;
+        std::vector<int> disks;
+    };
+    auto add = [](Moved& m, const FileRow::On& o) { m.read += o.read; m.write += o.write; m.busy += o.busy; };
+    static struct {
+        int host = 0;
+        uint64_t seq = ~0ull, hello = 0;
+        int col = -2;
+        bool desc = false;
+        std::vector<int> groups;                    // the disks' numbers or the controllers' places, hardest working first
+        std::vector<Line> lines;
+        std::unordered_map<int, DiskLoad> load;     // of each group, as it was last painted
+        std::unordered_map<int, Moved> disk, group; // what the files on each come to
+    } shown;
+    if (shown.host != h.id || shown.seq != h.procSeq || shown.hello != h.helloSeq || shown.col != g_fileSort || shown.desc != g_fileDesc) {
+        const bool again = shown.host == h.id && shown.hello == h.helloSeq && shown.col == g_fileSort;   // the same list a second later
+        shown.host = h.id; shown.seq = h.procSeq; shown.hello = h.helloSeq; shown.col = g_fileSort; shown.desc = g_fileDesc;
+        shown.lines.clear();
+        shown.load.clear();
+        shown.disk.clear();
+        shown.group.clear();
+        std::vector<Line> files;
+        for (int i = 0; i < static_cast<int>(h.files.size()); i++) {
+            const FileRow& f = h.files[i];
+            const size_t own = files.size();
+            for (auto& o : f.on) {
+                add(shown.disk[o.disk], o);
+                if (!grouped && f.path.empty()) continue;   // what belongs to no file says little there
+                const DiskDesc* d = byCtl ? diskOf(h, o.disk) : nullptr;
+                const int group = byDisk ? o.disk : d ? d->controller : -1;
+                auto l = std::find_if(files.begin() + own, files.end(), [&](const Line& x) { return x.group == group; });
+                if (l == files.end()) l = files.insert(l, Line{{}, group, i});
+                add(*l, o);
+                l->score += o.score;
+                l->more = std::max(l->more, o.more);
+                l->disks.push_back(o.disk);
+                add(shown.group[group], o);
             }
-        });
+        }
+        if (grouped) {
+            auto has = [](const std::vector<int>& v, int id) { return std::find(v.begin(), v.end(), id) != v.end(); };
+            std::vector<int> present;
+            for (auto& l : files)
+                if (!has(present, l.group)) present.push_back(l.group);
+            // A disk can be hard at work with nothing to show for it, one that has stopped answering above all.
+            for (auto& d : h.disks) {
+                const int id = byDisk ? d.number : d.controller;
+                if (!has(present, id) && d.active >= (again && has(shown.groups, id) ? 1.f : 5.f)) present.push_back(id);
+            }
+            std::sort(present.begin(), present.end());
+            std::vector<int> order;
+            if (again)
+                for (int id : shown.groups)
+                    if (has(present, id)) order.push_back(id);
+            for (int id : present)
+                if (!has(order, id)) order.push_back(id);
+            // Two that are both flat out would change places every second. So once they are listed,
+            // one only moves ahead of another when it is clearly working harder.
+            std::unordered_map<int, float> rank;
+            for (int id : order) {
+                const DiskLoad& l = shown.load[id] = loadOf(h, byCtl, id, shown.group[id]);
+                rank[id] = l.most() + std::clamp(l.ms, 0.f, 1000.f) / 1000.f;
+            }
+            const float margin = again ? 8.f : 0.f;
+            for (size_t i = 1; i < order.size(); i++)
+                for (size_t j = 0; j < i; j++)
+                    if (rank[order[i]] > rank[order[j]] + margin) {
+                        std::rotate(order.begin() + j, order.begin() + i, order.begin() + i + 1);
+                        break;
+                    }
+            shown.groups = std::move(order);
+            std::stable_sort(files.begin(), files.end(), [](const Line& a, const Line& b) { return a.score > b.score; });
+            for (int id : shown.groups) {
+                shown.lines.push_back(Line{{}, id});
+                for (auto& l : files)
+                    if (l.group == id) shown.lines.push_back(l);
+            }
+        } else {
+            shown.groups.clear();
+            shown.lines = std::move(files);
+            if (g_fileSort >= 0) {
+                const int c = g_fileSort;
+                const bool d = g_fileDesc;
+                auto words = [](const std::wstring& a, const std::wstring& b) {
+                    return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+                };
+                std::stable_sort(shown.lines.begin(), shown.lines.end(), [&](const Line& a, const Line& b) {
+                    const FileRow &x = h.files[d ? b.row : a.row], &y = h.files[d ? a.row : b.row];
+                    switch (c) {
+                        case 0: return words(x.file, y.file);
+                        case 1: return words(x.proc, y.proc);
+                        case 2: return x.read < y.read;
+                        case 3: return x.write < y.write;
+                        default: return x.read + x.write < y.read + y.write;
+                    }
+                });
+            }
+        }
     }
-    auto fileAt = [&](size_t k) -> const FileRow& { return h.files[byColumn ? sorted.order[k] : k]; };
+    const std::vector<Line>& lines = shown.lines;
 
-    const float rowH = 23;
+    const float rowH = 23, gap = 9;   // the gap: some air above every heading but the first
+    const float air = shown.groups.empty() ? 0.f : gap * (shown.groups.size() - 1);
     R body{r.x + 6, hy + 26, r.w - 12, r.b() - (hy + 26) - 8};
-    size_t first = tableScroll(P_FILES, body, h.files.size(), rowH, dt);
-    if (h.files.empty()) {
+    tableScroll(P_FILES, body, lines.size(), rowH, dt, air);
+    if (lines.empty()) {
         text(r.x + r.w * 0.5f, body.y + 40, F_SMALL, col(pal::faint), L"No disk activity right now", 1);
         return;
     }
@@ -3318,19 +3584,71 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
     // the hovered row's path to show.
     if (g_pass == 1 && !hover(body)) return;
 
-    clipPush(body);
-    for (size_t k = first; k < h.files.size(); k++) {
-        float y = body.y + k * rowH - g_scroll[P_FILES];
+    auto tipBeside = [&](float y, const std::vector<TipLine>& tip) {
+        const bool below = y + rowH + 2 + 8 + 16.f * tip.size() < G.H - 8;
+        floatTip(in.mx, below ? y + rowH + 2 : y - 2, tip, !below);
+    };
+    const float xRates = merged ? xWrite : xRead;
+    bool inColumn = procW > 0;   // the headings' figures stand above the processes, unless a name is too long for that
+    for (int id : shown.groups) inColumn = inColumn && textW(F_BOLD, loadName(h, byCtl, id).first) + 20 <= fileW;
+    auto headingAt = [&](int id, float y) {
+        if (g_pass == 0) shown.load[id] = loadOf(h, byCtl, id, shown.group[id]);
+        const DiskLoad& l = shown.load[id];
+        if (g_pass == 1) {
+            if (hover({body.x, y, body.w, rowH})) tipBeside(y, loadTip(h, byCtl, id, l, shown.disk));
+            return;
+        }
+        loadHeading(h, {x0 + 6, y, xRates - x0 - 12, rowH}, inColumn ? xProc + 6 : 0.f, xEnd - x0 - 14, byCtl, id, l);
+        if (merged) {
+            if (l.read + l.write >= 1) text(xEnd - 8, y + 2, F_BODY, col(pal::text, 0.9f), rateStr(l.read + l.write), 2);
+        } else {
+            if (l.read >= 1) text(xWrite - 8, y + 2, F_BODY, col(pal::text, 0.9f), rateStr(l.read), 2);
+            if (l.write >= 1) text(xEnd - 8, y + 2, F_BODY, col(pal::text, 0.9f), rateStr(l.write), 2);
+        }
+    };
+    // The heading of the rows on top stays in sight while they scroll by, until the next one pushes it out.
+    R rows = body;
+    if (grouped) {
+        int top = shown.groups[0];
+        float pinY = body.y, y = body.y - g_scroll[P_FILES];
+        for (size_t k = 1; k < lines.size(); k++) {
+            y += rowH;
+            if (lines[k].row >= 0) continue;
+            y += gap;
+            if (y > body.y) { pinY = std::min(body.y, y - gap - rowH); break; }
+            top = lines[k].group;
+        }
+        clipPush(body);
+        headingAt(top, pinY);
+        clipPop();
+        rows.y = std::max(body.y, pinY + rowH);
+        rows.h = body.b() - rows.y;
+    }
+    clipPush(rows);
+    float y = body.y - g_scroll[P_FILES] - rowH;
+    for (size_t k = 0; k < lines.size(); k++) {
+        const Line& ln = lines[k];
+        y += rowH + (ln.row < 0 && k ? gap : 0.f);
+        if (y + rowH <= rows.y) continue;
         if (y > body.b()) break;
-        const FileRow& f = fileAt(k);
         R row{body.x, y, body.w, rowH};
-        bool hov = hover(row) && hover(body);
-        bool live = f.read + f.write > 0;   // a row lingers, dimmed, for a few seconds after its last transfer
+        bool hov = hover(row) && hover(rows);
+        if (ln.row < 0) {
+            if (g_pass == 0 || hov) headingAt(ln.group, y);
+            continue;
+        }
+        const FileRow& f = h.files[ln.row];
+        const float rd = ln.read, wt = ln.write;
+        bool live = rd + wt > 0;   // a row lingers, dimmed, for a few seconds after its last transfer
         if (hov) rfill({row.x, row.y + 1, row.w, row.h - 2}, 5, col(0x171C28));
-        float fr = rateHeat(f.read), fw = rateHeat(f.write);
+        if (grouped && ln.busy > 0) {   // its part of what the heading above it is busy with
+            const float part = ln.busy / shown.group[ln.group].busy;
+            rfill({x0, y + 3, std::max(3.f, (xRates - x0 - 6) * part), rowH - 6}, 4, col(0x1A2433));
+        }
+        float fr = rateHeat(rd), fw = rateHeat(wt);
         if (merged) {   // one figure, in the colour of whichever direction is doing more
-            const bool wr = f.write >= f.read;
-            const float fm = rateHeat(f.read + f.write);
+            const bool wr = wt >= rd;
+            const float fm = rateHeat(rd + wt);
             if (fm > 0) rfill({xWrite + 3, y + 3, writeW - 6, rowH - 6}, 4, acc(wr ? pal::diskW : pal::diskR, 0.025f + 0.20f * fm, fm * 0.4f));
         } else {
             if (fr > 0) rfill({xRead + 3, y + 3, readW - 6, rowH - 6}, 4, acc(pal::diskR, 0.025f + 0.20f * fr, fr * 0.4f));
@@ -3338,35 +3656,59 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
         }
 
         float avail = fileW - 14;
-        const std::wstring& name = fit(F_BODY, f.file, avail);
-        float used = text(x0 + 6, y + 3, F_BODY, col(pal::text, live ? (hov ? 1.f : 0.92f) : 0.45f), name);
+        // Under a controller with more than one, which of its disks it is on. What has no path says what it is instead.
+        const std::wstring disk = byCtl && shown.load[ln.group].disks != 1 ? disksText(ln.disks) : std::wstring();
+        const std::wstring what = !f.path.empty() ? f.file
+                                  : !f.rest ? std::wstring(L"Not tied to a file")
+                                  : ln.disks.size() > 1 ? std::wstring(L"More files")   // the same ones or others: each disk counts its own
+                                                        : fmt(L"%u more file%s", ln.more, ln.more == 1 ? L"" : L"s");
+        float diskW = disk.empty() ? 0.f : textW(F_SMALL, disk) + 10;
+        if (avail - diskW < std::min(90.f, textW(F_BODY, what))) diskW = 0;   // the name comes first
+        float used = text(x0 + 6, y + 3, F_BODY, col(f.path.empty() ? pal::dim : pal::text, live ? (hov ? 1.f : 0.92f) : 0.45f), fit(F_BODY, what, avail - diskW));
+        if (diskW > 0) {
+            text(x0 + 6 + used + 10, y + 5, F_SMALL, col(pal::dim, live ? 1.f : 0.6f), disk);
+            used += diskW;
+        }
         if (avail - used > 70 && !f.dir.empty())
             text(x0 + 6 + used + 10, y + 5, F_SMALL, col(pal::faint, live ? 1.f : 0.6f), fitPath(F_SMALL, f.dir, avail - used - 10));
         if (procW > 0)
             text(xProc + 6, y + 3, F_BODY, col(pal::dim, live ? 1.f : 0.5f),
                  fit(F_BODY, f.proc.empty() ? fmt(L"PID %u", f.pid) : f.proc, procW - 12));
         if (merged) {
-            if (f.read + f.write >= 1) text(xEnd - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(f.read + f.write), 2);
+            if (rd + wt >= 1) text(xEnd - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(rd + wt), 2);
         } else {
-            if (f.read >= 1) text(xWrite - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(f.read), 2);
-            if (f.write >= 1) text(xEnd - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(f.write), 2);
+            if (rd >= 1) text(xWrite - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(rd), 2);
+            if (wt >= 1) text(xEnd - 8, y + 3, F_BODY, col(pal::text, 0.9f), rateStr(wt), 2);
         }
 
         if (hov && g_pass == 1) {
             // The whole path, which the row rarely has room for, and whatever the pane is too narrow to show.
-            std::vector<TipLine> lines = {{pal::text, fitPath(F_SMALL, f.path, G.W - 60)}};
+            std::vector<TipLine> tip;
+            if (!f.path.empty()) tip.push_back({pal::text, fitPath(F_SMALL, f.path, G.W - 60)});
+            else if (f.rest) tip.push_back({pal::text, L"Files that took less of the disk's time than the ones listed, added up"});
+            else tip.push_back({pal::text, L"Transfers Windows names no file for, such as a program reading the disk itself"});
             if (procW == 0 || merged) {
                 std::wstring more = f.proc.empty() ? fmt(L"PID %u", f.pid) : f.proc;
-                if (f.read >= 1) more += L"   \x00B7   read " + rateStr(f.read);
-                if (f.write >= 1) more += L"   \x00B7   write " + rateStr(f.write);
-                lines.push_back({pal::dim, more});
+                if (rd >= 1) more += L"   \x00B7   read " + rateStr(rd);
+                if (wt >= 1) more += L"   \x00B7   write " + rateStr(wt);
+                tip.push_back({pal::dim, more});
             }
-            const bool below = y + rowH + 2 + 8 + 16.f * lines.size() < G.H - 8;
-            floatTip(in.mx, below ? y + rowH + 2 : y - 2, lines, !below);
+            // Where it is, and how much of what keeps that disk busy it is: small transfers count for more than their size.
+            size_t told = 0;
+            for (auto& o : f.on) {
+                if (std::find(ln.disks.begin(), ln.disks.end(), o.disk) == ln.disks.end() || told++ >= 8) continue;
+                const DiskDesc* d = diskOf(h, o.disk);
+                const ControllerDesc* c = d && ln.disks.size() == 1 ? controllerOf(h, d->controller) : nullptr;
+                std::wstring s = d ? d->name : diskLabel(o.disk);
+                if (c) s += L"   \x00B7   " + c->name;
+                if (o.busy > 0) s += fmt(L"   \x00B7   %.0f%% of its load", o.busy / shown.disk[o.disk].busy * 100.f);
+                tip.push_back({pal::diskR, s});
+            }
+            tipBeside(y, tip);
         }
     }
     clipPop();
-    tableScrollbar(P_FILES, r, body, h.files.size(), rowH);
+    tableScrollbar(P_FILES, r, body, lines.size(), rowH, air);
 }
 
 // ---- health view: the things that should be boring ----
@@ -3934,20 +4276,12 @@ static void connsView(Host& h, const R& r, float hy, float dt) {
         float px = r.x + 14;
         static const wchar_t* names[2] = {L"Connections", L"Listening"};
         for (int i = 0; i < 2; i++) {
-            const std::wstring count = std::to_wstring(built.rows[i].size());
-            const float nw = textW(F_SMALL, names[i]), pw = nw + textW(F_SMALL, count) + 28;
-            R pill{px, hy + 1, pw, 22};
-            const bool on = mode == i, hov = hover(pill);
-            rfill(pill, 7, on ? acc(pal::cpu, 0.16f, 0.1f) : col(hov ? 0x1B2130 : 0x131722));
-            rstroke(pill, 7, on ? acc(pal::cpu, 0.6f, 0.2f) : col(pal::border));
-            text(pill.x + 10, pill.y + 3, F_SMALL, col(on || hov ? pal::text : pal::dim), names[i]);
-            text(pill.x + 10 + nw + 8, pill.y + 3, F_SMALL, col(pal::dim), count);
-            if (!on && clicked(pill)) {
-                g_connMode = i;
-                g_scroll[P_CONNS] = g_scrollTarget[P_CONNS] = 0;
-                usage::opened(viewOf(P_CONNS));
-            }
-            px += pw + 6;
+            bool chosen = false;
+            px += choicePill(px, hy + 1, names[i], std::to_wstring(built.rows[i].size()), mode == i, chosen);
+            if (!chosen) continue;
+            g_connMode = i;
+            g_scroll[P_CONNS] = g_scrollTarget[P_CONNS] = 0;
+            usage::opened(viewOf(P_CONNS));
         }
         // How much each one is carrying comes from the same trace as the Files view.
         std::wstring note;
@@ -4371,7 +4705,8 @@ static void diskPane(const PaneCtx& c, const R& r) {
             if (f.disks[i].active > busiest) { busiest = f.disks[i].active; busyIdx = i; }
         }
         std::wstring stats = L"read " + rateStr(rd) + L"   \x00B7   write " + rateStr(wr);
-        if (busyIdx >= 0 && busiest >= 1.f) stats += fmt(L"   \x00B7   Disk %d %.0f%% active", busyIdx, busiest);
+        const int busyNo = busyIdx >= 0 && busyIdx < static_cast<int>(h.disks.size()) ? h.disks[busyIdx].number : busyIdx;
+        if (busyIdx >= 0 && busiest >= 1.f) stats += fmt(L"   \x00B7   Disk %d %.0f%% active", busyNo, busiest);
         std::wstring sub;
         for (size_t i = 0; i < h.vols.size() && i < 4; i++)
             sub += (i ? L"   " : L"") + h.vols[i].name + L" " + bytesStr(double(h.vols[i].free)) + L" free";
@@ -4392,8 +4727,8 @@ static void diskPane(const PaneCtx& c, const R& r) {
         // answers in a millisecond is fine, one that takes a hundred is what everything waits for.
         if (busyIdx >= 0 && busiest >= 1.f && f.disks[busyIdx].responseMs >= 0) {
             const float ms = f.disks[busyIdx].responseMs;
-            std::wstring note = fmt(ms < 10 ? L"%.1f ms response" : L"%.0f ms response", ms);
-            if (f.disks.size() > 1) note = fmt(L"Disk %d  \x00B7  ", busyIdx) + note;
+            std::wstring note = msStr(ms) + L" response";
+            if (f.disks.size() > 1) note = fmt(L"Disk %d  \x00B7  ", busyNo) + note;
             cornerNote(g, chip, note, ms >= 100 ? pal::warn : pal::faint);
         }
         uint64_t idx; float x;
@@ -5062,7 +5397,7 @@ static void loadSettings(WINDOWPLACEMENT& wp, bool& havePlacement) {
     g_connSort[1] = std::clamp(get(L"listeningSortColumn", g_connSort[1]), -1, 3);
     g_connDesc[1] = get(L"listeningSortDescending", g_connDesc[1] ? 1 : 0) != 0;
     g_sortDesc = get(L"sortDescending", g_sortDesc ? 1 : 0) != 0;
-    g_fileSort = std::clamp(get(L"filesSortColumn", g_fileSort), -1, 4);
+    g_fileSort = std::clamp(get(L"filesSortColumn", g_fileSort), -1, kByController);
     g_fileDesc = get(L"filesSortDescending", g_fileDesc ? 1 : 0) != 0;
     g_coresView = std::clamp(get(L"coresView", g_coresView), 0, 1);
     g_chipLevel = std::clamp(get(L"healthChips", g_chipLevel), 0, 2);
