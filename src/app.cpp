@@ -3214,10 +3214,15 @@ static size_t tableScroll(int pane, const R& body, size_t count, float rowH, flo
 }
 static void tableScrollbar(int pane, const R& r, const R& body, size_t count, float rowH, float more = 0) {
     float maxScroll = std::max(0.f, count * rowH + more - body.h);
-    if (maxScroll <= 0) return;
+    if (maxScroll <= 0 || body.h < 24) return;
     float th = std::max(24.f, body.h * body.h / (count * rowH + more));
     float ty = body.y + (body.h - th) * (g_scroll[pane] / maxScroll);
     rfill({r.r() - 7, ty, 3, th}, 1.5f, col(0xFFFFFF, 0.06f));
+}
+
+// What an empty list says instead, if its pane is tall enough for a line.
+static void emptyNote(const R& body, const wchar_t* s) {
+    if (body.h >= 18) text(body.x + body.w * 0.5f, body.y + std::min(40.f, (body.h - 18) * 0.5f), F_SMALL, col(pal::faint), s, 1);
 }
 
 // Tint behind a transfer rate: nothing below ~16 KB/s, full at ~160 MB/s.
@@ -3387,9 +3392,12 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
     if (h.ioTrace != 0) {
         // Windows only hands this out to an administrator.
         if (!h.haveHello) return;
-        float cx = r.x + r.w * 0.5f, y = r.y + std::min(150.f, r.h * 0.3f);
+        const float tall = h.ioTrace != 1 ? 50.f : h.local ? 116.f : 90.f, end = r.b() - 4;   // all of it, and where the pane ends
+        float cx = r.x + r.w * 0.5f, y = std::max(hy + 2, std::min(r.y + std::min(150.f, r.h * 0.3f), end - tall));
         float wrap = r.w - 56;
+        const bool explain = y + tall <= end;   // a short pane keeps the button and leaves the explanation out
         auto line = [&](int font, uint32_t color, const std::wstring& s) {
+            if (font == F_SMALL && !explain) return;
             text(cx, y, font, col(color), fit(font, s, wrap), 1);
             y += font == F_MED ? 30.f : 20.f;
         };
@@ -3398,8 +3406,8 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
             if (h.local) {
                 line(F_SMALL, pal::dim, L"Windows shows which files are in use, and each program's");
                 line(F_SMALL, pal::dim, L"network traffic, only to a program running as administrator.");
-                y += 12;
-                if (button({cx - 110, y, 220, 34}, L"Restart as administrator", 1)) postElevate("files");
+                if (explain) y += 12;
+                if (y + 34 <= end && button({cx - 110, y, 220, 34}, L"Restart as administrator", 1)) postElevate("files");
             } else {
                 line(F_SMALL, pal::dim, L"Windows shows which files are in use, and each program's");
                 line(F_SMALL, pal::dim, L"network traffic, only to an administrator. The account Farsight");
@@ -3431,6 +3439,7 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
         }
         hy += 28;
     }
+    if (hy + 26 > r.b() - 4) return;   // too short a pane for a list
 
     // In a narrow pane the process column goes first, then read and write share one column.
     const bool merged = r.w < 330;
@@ -3577,7 +3586,7 @@ static void filesView(Host& h, const R& r, float hy, float dt) {
     R body{r.x + 6, hy + 26, r.w - 12, r.b() - (hy + 26) - 8};
     tableScroll(P_FILES, body, lines.size(), rowH, dt, air);
     if (lines.empty()) {
-        text(r.x + r.w * 0.5f, body.y + 40, F_SMALL, col(pal::faint), L"No disk activity right now", 1);
+        emptyNote(body, L"No disk activity right now");
         return;
     }
     // The rows are painted in the static layer; the per-frame pass only has
@@ -3742,7 +3751,7 @@ static std::vector<std::wstring> wrapText(int font, const std::wstring& s, float
 
 static void healthView(Host& h, const R& r, float hy, float dt) {
     if (h.health.empty()) {
-        if (h.haveHello) text(r.x + r.w * 0.5f, hy + 60, F_SMALL, col(pal::faint), L"Checking\x2026", 1);
+        if (h.haveHello) emptyNote({r.x, hy + 20, r.w, r.b() - (hy + 20) - 8}, L"Checking\x2026");
         return;
     }
     // Laid out once per update into lines of equal height, so it scrolls like the other views.
@@ -4166,7 +4175,7 @@ static bool isLoopback(const uint8_t* a, bool v6) {
 
 static void connsView(Host& h, const R& r, float hy, float dt) {
     if (!h.haveConns) {
-        if (h.haveHello) text(r.x + r.w * 0.5f, hy + 60, F_SMALL, col(pal::faint), L"Reading\x2026", 1);
+        if (h.haveHello) emptyNote({r.x, hy + 20, r.w, r.b() - (hy + 20) - 8}, L"Reading\x2026");
         return;
     }
     struct Row {
@@ -4290,6 +4299,7 @@ static void connsView(Host& h, const R& r, float hy, float dt) {
         if (!note.empty() && r.r() - 16 - px > 90) text(r.r() - 16, hy + 4, F_SMALL, col(pal::faint), fit(F_SMALL, note, r.r() - 16 - px - 8), 2);
     }
     hy += 28;
+    if (hy + 26 > r.b() - 4) return;   // too short a pane for a list
 
     // Columns: [0] is the process and takes what is left.
     struct Col { int id; const wchar_t* name; float w; bool right; };
@@ -4337,7 +4347,7 @@ static void connsView(Host& h, const R& r, float hy, float dt) {
     R body{r.x + 6, hy + 26, r.w - 12, r.b() - (hy + 26) - 8};
     size_t first = tableScroll(P_CONNS, body, rows.size(), rowH, dt);
     if (rows.empty()) {
-        text(r.x + r.w * 0.5f, body.y + 40, F_SMALL, col(pal::faint), mode == 0 ? L"No connections open" : L"Nothing is listening", 1);
+        emptyNote(body, mode == 0 ? L"No connections open" : L"Nothing is listening");
         return;
     }
     if (g_pass == 1 && !hover(body)) return;
